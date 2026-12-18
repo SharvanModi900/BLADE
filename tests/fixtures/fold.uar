@@ -1,0 +1,69 @@
+{
+  "format": "uar/1",
+  "app": {
+    "name": "fold",
+    "version": "0.1.0",
+    "doc": "A fixture written for the optimization pass, because no other definition in this repository states arithmetic the runtime could have answered while compiling. Four literal pairs, one per place an expression is lowered: a derived field, a precondition and two writes. `tests/image.rs` reads them out of the artifact and `tests/optimize.rs` runs the commands, both ways, to show that a shorter plan answers the same call."
+  },
+
+  "units": [
+    {
+      "name": "bin",
+      "title": "sku",
+      "doc": "One bin. `count` is what the commands move and `bundle` is what a shipment is worth: derived, so that the fold happens inside a recomputation entry rather than only inside a plan.",
+      "properties": [
+        { "name": "sku", "type": "text(32)", "required": true, "unique": true },
+        { "name": "count", "type": "int", "required": true, "default": 0 },
+        { "name": "bundle", "type": "int", "derived": "count * (12 - 2)" }
+      ]
+    }
+  ],
+
+  "capabilities": [
+    {
+      "name": "clerk",
+      "operations": ["new_bin", "top_up"],
+      "doc": "Both commands, granted to one role: one brings a bin into existence on an empty state, so that a run of this fixture can be *accepted* rather than only refused, and the other moves what is already there."
+    }
+  ],
+
+  "operations": [
+    {
+      "name": "new_bin",
+      "mode": "command",
+      "requires": "clerk",
+      "reads": ["unit:bin"],
+      "writes": ["unit:bin"],
+      "inputs": [{ "name": "sku", "type": "text(32)", "required": true }],
+      "outputs": [{ "name": "count", "type": "int" }],
+      "idempotent": false,
+      "body": [
+        { "create": "bin", "as": "row" },
+        { "set": "row.sku", "to": "sku" },
+        { "set": "row.count", "to": "6 * 7" },
+        { "return": ["row.count"] }
+      ],
+      "doc": "The command that makes a run of this fixture possible at all: an empty state has no bin to find, so `top_up` refuses there and `new_bin` answers. Its `6 * 7` is a carton the author counted once, and the plan that fills the row is two instructions shorter for it."
+    },
+    {
+      "name": "top_up",
+      "mode": "command",
+      "requires": "clerk",
+      "reads": ["unit:bin"],
+      "writes": ["unit:bin"],
+      "inputs": [
+        { "name": "sku", "type": "text(32)", "required": true },
+        { "name": "quantity", "type": "int", "required": true, "min": 1 }
+      ],
+      "outputs": [{ "name": "count", "type": "int" }],
+      "precondition": "quantity >= 12 - 2",
+      "idempotent": false,
+      "body": [
+        { "find": "bin", "as": "row", "where": "bin.sku == sku" },
+        { "set": "row.count", "to": "row.count + 6 * 7" },
+        { "return": ["row.count"] }
+      ],
+      "doc": "Two literal pairs the pass can fold, in the two places a plan evaluates an expression. The precondition's `12 - 2` guards the call and the write's `6 * 7` is a carton size the author decided while typing; folding both is what makes the emitted plan shorter, and the run still adds forty-two to whatever the bin held."
+    }
+  ]
+}

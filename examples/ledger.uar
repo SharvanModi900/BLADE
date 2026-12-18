@@ -1,0 +1,116 @@
+{
+  "format": "uar/1",
+  "app": { "name": "ledger", "version": "0.1.0" },
+
+  "units": [
+    {
+      "name": "account",
+      "title": "name",
+      "properties": [
+        { "name": "name", "type": "text(40)", "required": true, "unique": true },
+        { "name": "closed", "type": "bool", "required": true, "default": false },
+        { "name": "balance", "type": "int", "derived": "sum(holds.amount)", "doc": "Never stored: it is the sum of the entries the relation points at." }
+      ]
+    },
+    {
+      "name": "entry",
+      "title": "memo",
+      "properties": [
+        { "name": "memo", "type": "text(80)", "required": true },
+        { "name": "amount", "type": "int", "required": true }
+      ]
+    }
+  ],
+
+  "relations": [
+    {
+      "name": "holds",
+      "from": "account",
+      "to": "entry",
+      "cardinality": "1:n",
+      "on_delete": "cascade",
+      "on_delete_inverse": "restrict"
+    }
+  ],
+
+  "constraints": [
+    {
+      "name": "entry_is_within_a_million",
+      "on": "unit:entry",
+      "check": "amount <= 1000000",
+      "message": "one entry is capped, so a typo is not a fortune",
+      "severity": "error"
+    }
+  ],
+
+  "capabilities": [
+    { "name": "reader", "operations": ["list_accounts"] },
+    { "name": "keeper", "operations": ["list_accounts", "open_account", "post_entry"] }
+  ],
+
+  "operations": [
+    {
+      "name": "list_accounts",
+      "mode": "query",
+      "requires": "reader",
+      "reads": ["unit:account"],
+      "outputs": [
+        { "name": "name", "type": "text(40)" },
+        { "name": "balance", "type": "int" }
+      ],
+      "idempotent": true
+    },
+    {
+      "name": "open_account",
+      "mode": "command",
+      "requires": "keeper",
+      "writes": ["unit:account"],
+      "inputs": [{ "name": "name", "type": "text(40)", "required": true }],
+      "outputs": [{ "name": "name", "type": "text(40)" }],
+      "precondition": "len(name) >= 1",
+      "idempotent": false,
+      "body": [
+        { "create": "account", "as": "acc" },
+        { "set": "acc.name", "to": "name" },
+        { "return": ["acc.name"] }
+      ]
+    },
+    {
+      "name": "post_entry",
+      "mode": "command",
+      "requires": "keeper",
+      "reads": ["unit:account", "unit:entry", "rel:holds"],
+      "writes": ["unit:entry", "rel:holds"],
+      "inputs": [
+        { "name": "account_name", "type": "text(40)", "required": true },
+        { "name": "memo", "type": "text(80)", "required": true },
+        { "name": "amount", "type": "int", "required": true }
+      ],
+      "outputs": [{ "name": "balance", "type": "int" }],
+      "precondition": "len(memo) >= 1",
+      "idempotent": false,
+      "body": [
+        { "find": "account", "as": "acc", "where": "acc.name == account_name" },
+        { "create": "entry", "as": "line" },
+        { "set": "line.memo", "to": "memo" },
+        { "set": "line.amount", "to": "amount" },
+        { "link": "holds", "from": "acc", "to": "line" },
+        { "return": ["acc.balance"] }
+      ]
+    }
+  ],
+
+  "views": [
+    {
+      "name": "book",
+      "unit": "account",
+      "kind": "list",
+      "elements": [
+        { "kind": "heading", "name": "title", "label": "Accounts" },
+        { "kind": "table", "name": "grid", "bind": "account" },
+        { "kind": "status", "name": "total", "bind": "balance" },
+        { "kind": "button", "name": "post", "label": "Post entry", "operation": "post_entry" }
+      ]
+    }
+  ]
+}

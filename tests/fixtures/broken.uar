@@ -1,0 +1,5 @@
+{
+  "format": "uar/1",
+  "app": { "name": "cli", "version": "0.1.0" },
+  "units": [
+    { "name": "thing", "properties": [

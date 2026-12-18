@@ -1,0 +1,89 @@
+{
+  "format": "uar/1",
+  "app": {
+    "name": "restock",
+    "version": "0.1.0",
+    "doc": "A fixture whose commands state bodies, so that the instructions a plan is made of are tested against a compiled definition rather than a hand-written sequence: `tests/image.rs` reads the emitted order, `tests/execution.rs` runs it. Two bodied commands, because one statement list cannot show both a straight line and a join: `top_up` is find, write, return; `take_out` adds an author's refusal and an if whose two arms write different fields. `arrange` states no body at all, which is the shape every definition had before 8A and the one `tests/cli.rs` reports a command that wrote nothing on."
+  },
+
+  "units": [
+    {
+      "name": "part",
+      "title": "sku",
+      "doc": "One bin in the store. `count` is held rather than derived because it is a physical quantity a person checks, and `note` is optional because most bins need no comment.",
+      "properties": [
+        { "name": "sku", "type": "text(32)", "required": true, "unique": true },
+        { "name": "count", "type": "int", "required": true, "default": 0 },
+        { "name": "note", "type": "text(40)" }
+      ]
+    }
+  ],
+
+  "capabilities": [
+    {
+      "name": "clerk",
+      "operations": ["top_up", "take_out", "arrange"],
+      "doc": "The two moves a body performs, plus the one command that states none. Both moves are granted together because the difference between them is a business rule, not a permission."
+    }
+  ],
+
+  "operations": [
+    {
+      "name": "top_up",
+      "mode": "command",
+      "requires": "clerk",
+      "reads": ["unit:part"],
+      "writes": ["unit:part"],
+      "inputs": [
+        { "name": "sku", "type": "text(32)", "required": true },
+        { "name": "quantity", "type": "int", "required": true, "min": 1 }
+      ],
+      "outputs": [{ "name": "count", "type": "int" }],
+      "precondition": "quantity >= 1",
+      "idempotent": false,
+      "body": [
+        { "find": "part", "as": "row", "where": "part.sku == sku" },
+        { "set": "row.count", "to": "row.count + quantity" },
+        { "return": ["row.count"] }
+      ],
+      "doc": "The straight case: one row, one write, one answer. Its plan is the sequence `plan.rs` is expected to emit, instruction for instruction."
+    },
+    {
+      "name": "take_out",
+      "mode": "command",
+      "requires": "clerk",
+      "reads": ["unit:part"],
+      "writes": ["unit:part"],
+      "inputs": [
+        { "name": "sku", "type": "text(32)", "required": true },
+        { "name": "quantity", "type": "int", "required": true, "min": 1 }
+      ],
+      "outputs": [{ "name": "count", "type": "int" }],
+      "idempotent": false,
+      "body": [
+        { "find": "part", "as": "row", "where": "row.sku == sku" },
+        { "refuse": "row.count < quantity", "message": "the bin does not hold that many" },
+        {
+          "if": "row.count == quantity",
+          "then": [{ "set": "row.count", "to": "0" }, { "unset": "row.note" }],
+          "else": [
+            { "set": "row.count", "to": "row.count - quantity" },
+            { "set": "row.note", "to": "'partly drawn'" }
+          ]
+        },
+        { "return": ["row.count"] }
+      ],
+      "doc": "The branching case. Drawing the whole bin empties it and retires its note; drawing part of it leaves the remainder and says so. Each arm is stack-neutral, so the join after them has one state to name rather than two, and the refusal is structured — it cannot fall through."
+    },
+    {
+      "name": "arrange",
+      "mode": "command",
+      "requires": "clerk",
+      "reads": ["unit:part"],
+      "writes": ["unit:part"],
+      "inputs": [{ "name": "sku", "type": "text(32)", "required": true }],
+      "idempotent": true,
+      "doc": "States no body, which is the shape every definition had before milestone 8: the plan opens a transaction, performs the reads the signature granted and commits, and mutates nothing. `tests/cli.rs` runs it on an empty store to prove the report says so out loud instead of printing a bare success."
+    }
+  ]
+}

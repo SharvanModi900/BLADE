@@ -1,0 +1,403 @@
+{
+  "format": "uar/1",
+  "app": {
+    "name": "shop",
+    "version": "0.1.0"
+  },
+
+  "units": [
+    {
+      "name": "product",
+      "title": "sku",
+      "doc": "A thing the shop can sell. Stock is held on the product because it is a fact about the product, not about any order.",
+      "properties": [
+        {
+          "name": "sku",
+          "type": "text(32)",
+          "required": true,
+          "unique": true,
+          "doc": "Author-supplied identity. Never regenerated, never derived: a barcode that changes on a Tuesday is a business incident."
+        },
+        { "name": "name", "type": "text(80)", "required": true },
+        {
+          "name": "price",
+          "type": { "type": "decimal", "scale": 2 },
+          "required": true,
+          "min": "0.00"
+        },
+        { "name": "stock", "type": "int", "required": true, "default": 0, "min": 0 },
+        { "name": "reserved", "type": "int", "required": true, "default": 0, "min": 0 },
+        {
+          "name": "available",
+          "type": "int",
+          "derived": "stock - reserved",
+          "doc": "Never stored. Two rules cannot disagree with it, because there is nothing to disagree about."
+        },
+        {
+          "name": "listed",
+          "type": "bool",
+          "required": true,
+          "default": false
+        }
+      ]
+    },
+    {
+      "name": "customer",
+      "title": "display",
+      "doc": "Someone the shop sells to. Contact details are optional; the relationship is not.",
+      "properties": [
+        {
+          "name": "display",
+          "type": "text(60)",
+          "required": true,
+          "doc": "What a clerk sees in the picker. Free-form on purpose."
+        },
+        {
+          "name": "email",
+          "type": { "type": "text", "max": 254, "optional": true },
+          "unique": false,
+          "doc": "Optional, so an optional property: absence is a fact, not an empty string."
+        },
+        {
+          "name": "credit",
+          "type": { "type": "decimal", "scale": 2 },
+          "required": true,
+          "default": "0.00",
+          "min": "0.00"
+        },
+        {
+          "name": "spent",
+          "type": { "type": "decimal", "scale": 2 },
+          "derived": "sum(bought.total)",
+          "doc": "Derived along the `bought` relation, so the dependency engine knows exactly which purchases invalidate it."
+        },
+        {
+          "name": "since",
+          "type": { "type": "date", "optional": true },
+          "doc": "A date the author supplies; the runtime never invents one, because an ambient clock would break replay."
+        }
+      ]
+    },
+    {
+      "name": "purchase",
+      "title": "reference",
+      "doc": "A completed sale. Lines are attached through `purchase_line`, so removing a line removes a fact rather than rewriting history.",
+      "properties": [
+        {
+          "name": "reference",
+          "type": "text(24)",
+          "required": true,
+          "unique": true
+        },
+        { "name": "placed_at", "type": "timestamp", "required": true },
+        {
+          "name": "total",
+          "type": { "type": "decimal", "scale": 2 },
+          "derived": "sum(purchase_line.total)",
+          "doc": "The money the shop actually took. Recomputed from the lines, never trusted from the client."
+        },
+        {
+          "name": "paid",
+          "type": { "type": "decimal", "scale": 2 },
+          "required": true,
+          "default": "0.00",
+          "min": "0.00"
+        }
+      ]
+    },
+    {
+      "name": "line",
+      "title": "position",
+      "doc": "One product on one purchase. It exists as a unit because it carries facts: how many, at what price.",
+      "properties": [
+        { "name": "position", "type": "int", "required": true, "min": 1 },
+        {
+          "name": "quantity",
+          "type": "int",
+          "required": true,
+          "min": 1
+        },
+        {
+          "name": "unit_price",
+          "type": { "type": "decimal", "scale": 2 },
+          "required": true,
+          "min": "0.00",
+          "doc": "Captured at sale time. A later price change must not rewrite an old receipt."
+        },
+        {
+          "name": "total",
+          "type": { "type": "decimal", "scale": 2 },
+          "derived": "quantity * unit_price"
+        }
+      ]
+    }
+  ],
+
+  "relations": [
+    {
+      "name": "bought",
+      "from": "customer",
+      "to": "purchase",
+      "cardinality": "1:n",
+      "on_delete": "cascade",
+      "on_delete_inverse": "restrict",
+      "doc": "Deleting a customer deletes their purchases; deleting a purchase leaves the customer intact."
+    },
+    {
+      "name": "purchase_line",
+      "from": "purchase",
+      "to": "line",
+      "cardinality": "1:n",
+      "on_delete": "cascade",
+      "on_delete_inverse": "restrict"
+    },
+    {
+      "name": "line_product",
+      "from": "line",
+      "to": "product",
+      "cardinality": "n:1",
+      "on_delete": "restrict",
+      "on_delete_inverse": "restrict",
+      "doc": "A product with lines against it cannot be deleted: the ledger would point at nothing."
+    },
+    {
+      "name": "wishlist",
+      "from": "customer",
+      "to": "product",
+      "cardinality": "n:n",
+      "on_delete": "detach",
+      "on_delete_inverse": "detach",
+      "attributes": [
+        {
+          "name": "added_rank",
+          "type": "int",
+          "required": true,
+          "default": 0,
+          "min": 0
+        }
+      ],
+      "doc": "Interest, not a commitment. Detaching on either side is honest because nothing about the wish is a transaction."
+    }
+  ],
+
+  "constraints": [
+    {
+      "name": "stock_covers_reservation",
+      "on": "unit:product",
+      "check": "stock >= reserved",
+      "message": "reserved stock cannot exceed the stock the shop holds",
+      "severity": "error"
+    },
+    {
+      "name": "listed_needs_price",
+      "on": "unit:product",
+      "check": "not listed or price > 0.00",
+      "message": "a listed product must have a price above zero",
+      "severity": "error"
+    },
+    {
+      "name": "purchase_is_paid",
+      "on": "unit:purchase",
+      "check": "paid >= total",
+      "message": "a purchase cannot close before it is paid for",
+      "severity": "error"
+    },
+    {
+      "name": "line_totals_are_ordered",
+      "on": "unit:line",
+      "check": "quantity <= 999",
+      "message": "a single line is capped so one keystroke cannot mint a million",
+      "severity": "error"
+    },
+    {
+      "name": "wish_rank_is_within_ten",
+      "on": "rel:wishlist",
+      "check": "this.added_rank <= 10",
+      "message": "a wish list beyond ten entries is a different feature",
+      "severity": "warning"
+    }
+  ],
+
+  "capabilities": [
+    {
+      "name": "shopper",
+      "operations": ["list_products", "product_detail"],
+      "doc": "Read-only. Nothing here can change the shop's state, so nothing here needs a transaction."
+    },
+    {
+      "name": "clerk",
+      "operations": ["list_products", "product_detail", "add_stock", "price_product", "record_purchase"],
+      "doc": "The people at the counter."
+    },
+    {
+      "name": "owner",
+      "operations": ["list_products", "product_detail", "add_product", "add_stock", "price_product", "record_purchase", "retire_product"],
+      "doc": "Destructive actions live here and nowhere else. Creating a catalogue entry lives here too: a row that never existed can be retired, so the two ends of a product's life belong to the same capability."
+    }
+  ],
+
+  "operations": [
+    {
+      "name": "list_products",
+      "mode": "query",
+      "requires": "shopper",
+      "reads": ["unit:product"],
+      "outputs": [
+        { "name": "sku", "type": "text(32)" },
+        { "name": "name", "type": "text(80)" },
+        { "name": "price", "type": { "type": "decimal", "scale": 2 } },
+        { "name": "available", "type": "int" }
+      ],
+      "idempotent": true,
+      "doc": "A query declares what it reads so the dependency engine can answer it from derived state without recomputation."
+    },
+    {
+      "name": "product_detail",
+      "mode": "query",
+      "requires": "shopper",
+      "reads": ["unit:product", "rel:line_product"],
+      "inputs": [{ "name": "sku", "type": "text(32)", "required": true }],
+      "outputs": [
+        { "name": "name", "type": "text(80)" },
+        { "name": "available", "type": "int" }
+      ],
+      "idempotent": true
+    },
+    {
+      "name": "add_product",
+      "mode": "command",
+      "requires": "owner",
+      "writes": ["unit:product"],
+      "inputs": [
+        { "name": "sku", "type": "text(32)", "required": true },
+        { "name": "name", "type": "text(80)", "required": true },
+        { "name": "price", "type": { "type": "decimal", "scale": 2 }, "required": true, "min": "0.00" }
+      ],
+      "outputs": [{ "name": "sku", "type": "text(32)" }],
+      "precondition": "len(sku) >= 1",
+      "idempotent": false,
+      "doc": "Creates the row, fills it and answers with the sku it minted. `stock` and `reserved` are deliberately not written: the declaration gives them a default, and a body that stored a zero it was about to read anyway would be a body describing a constant. Listing the product is this operation's business, which is why `listed_needs_price` is verified against the price supplied here.",
+      "body": [
+        { "create": "product", "as": "row" },
+        { "set": "row.sku", "to": "sku" },
+        { "set": "row.name", "to": "name" },
+        { "set": "row.price", "to": "price" },
+        { "set": "row.listed", "to": "true" },
+        { "return": ["row.sku"] }
+      ]
+    },
+    {
+      "name": "add_stock",
+      "mode": "command",
+      "requires": "clerk",
+      "reads": ["unit:product"],
+      "writes": ["unit:product"],
+      "inputs": [
+        { "name": "sku", "type": "text(32)", "required": true },
+        { "name": "quantity", "type": "int", "required": true, "min": 1 }
+      ],
+      "outputs": [{ "name": "stock", "type": "int" }],
+      "precondition": "quantity >= 1",
+      "idempotent": false,
+      "doc": "Not idempotent: delivering the same pallet twice is two facts. `record_purchase` below is idempotent, and the difference is a business decision, not a coding choice. The find is what makes the sku a lookup rather than a guess: no row named, no call.",
+      "body": [
+        { "find": "product", "as": "row", "where": "row.sku == sku" },
+        { "set": "row.stock", "to": "row.stock + quantity" },
+        { "return": ["row.stock"] }
+      ]
+    },
+    {
+      "name": "price_product",
+      "mode": "command",
+      "requires": "clerk",
+      "reads": ["unit:product"],
+      "writes": ["unit:product"],
+      "inputs": [
+        { "name": "sku", "type": "text(32)", "required": true },
+        { "name": "price", "type": { "type": "decimal", "scale": 2 }, "required": true, "min": "0.00" }
+      ],
+      "precondition": "price >= 0.00",
+      "idempotent": true,
+      "doc": "Idempotent: replaying it after a crash is safe, which is what lets the journal be a queue.",
+      "body": [
+        { "find": "product", "as": "row", "where": "row.sku == sku" },
+        { "set": "row.price", "to": "price" }
+      ]
+    },
+    {
+      "name": "record_purchase",
+      "mode": "command",
+      "requires": "clerk",
+      "reads": ["unit:product", "unit:purchase", "unit:line", "rel:bought", "rel:purchase_line", "rel:line_product"],
+      "writes": ["unit:purchase", "unit:line", "unit:product", "rel:purchase_line", "rel:line_product"],
+      "inputs": [
+        { "name": "reference", "type": "text(24)", "required": true },
+        { "name": "sku", "type": "text(32)", "required": true },
+        { "name": "quantity", "type": "int", "required": true, "min": 1 },
+        { "name": "placed_at", "type": "timestamp", "required": true }
+      ],
+      "outputs": [{ "name": "total", "type": { "type": "decimal", "scale": 2 } }],
+      "precondition": "quantity >= 1",
+      "idempotent": true,
+      "doc": "The reference is supplied by the author, so replaying the same purchase cannot create a second one: the unique index rejects it. The inventory rule lives here rather than in a `constraints` entry because it compares the sale with the row: `available` is stock minus reservations, and a rule written on the instance alone could not see the quantity the caller asked for. Refusing it stops the body before anything is minted, so a sale that cannot be filled leaves no purchase, no line and no stock change behind.",
+      "body": [
+        { "find": "product", "as": "row", "where": "row.sku == sku" },
+        { "refuse": "row.available < quantity", "message": "the shop does not hold that many" },
+        { "create": "purchase", "as": "sale" },
+        { "set": "sale.reference", "to": "reference" },
+        { "set": "sale.placed_at", "to": "placed_at" },
+        { "create": "line", "as": "sold" },
+        { "set": "sold.position", "to": "1" },
+        { "set": "sold.quantity", "to": "quantity" },
+        { "set": "sold.unit_price", "to": "row.price" },
+        { "link": "purchase_line", "from": "sale", "to": "sold" },
+        { "link": "line_product", "from": "sold", "to": "row" },
+        { "set": "sale.paid", "to": "sold.total" },
+        { "set": "row.stock", "to": "row.stock - quantity" },
+        { "return": ["sale.total"] }
+      ]
+    },
+    {
+      "name": "retire_product",
+      "mode": "command",
+      "requires": "owner",
+      "reads": ["unit:product", "rel:line_product"],
+      "writes": ["unit:product"],
+      "inputs": [{ "name": "sku", "type": "text(32)", "required": true }],
+      "precondition": "len(sku) >= 1",
+      "idempotent": true,
+      "doc": "Retiring flips `listed`; it never deletes. The relation's `restrict` rule is what keeps sold history pointing at a real product.",
+      "body": [
+        { "find": "product", "as": "row", "where": "row.sku == sku" },
+        { "set": "row.listed", "to": "false" }
+      ]
+    }
+  ],
+
+  "views": [
+    {
+      "name": "counter",
+      "unit": "product",
+      "kind": "list",
+      "doc": "Generated from the same declarations the compiler checked. There is no second place where a product's fields are listed.",
+      "elements": [
+        { "kind": "heading", "name": "title", "label": "Stock on hand" },
+        { "kind": "table", "name": "grid", "bind": "product" },
+        { "kind": "status", "name": "availability", "bind": "available" },
+        { "kind": "button", "name": "restock", "label": "Add stock", "operation": "add_stock" },
+        { "kind": "button", "name": "sell", "label": "Record purchase", "operation": "record_purchase" }
+      ]
+    },
+    {
+      "name": "price_tag",
+      "unit": "product",
+      "kind": "form",
+      "elements": [
+        { "kind": "field", "name": "sku", "bind": "sku" },
+        { "kind": "field", "name": "price", "bind": "price", "writable": true },
+        { "kind": "field", "name": "available", "bind": "available" },
+        { "kind": "button", "name": "save", "label": "Set price", "operation": "price_product" }
+      ]
+    }
+  ]
+}
