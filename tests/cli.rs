@@ -101,6 +101,11 @@ fn shop_v2() -> String {
     path(&Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/shop_v2.uar"))
 }
 
+/// A second application, so a test can show that nothing about the shop is baked into the runtime.
+fn ledger() -> String {
+    path(&Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/ledger.uar"))
+}
+
 /// The identity a store's header carries for an application called `name`, minted the way the compiler mints it.
 ///
 /// `erase` compares a typed name against the header through this path, so a test that hardcoded the fingerprint
@@ -3266,6 +3271,300 @@ fn the_shop_story_runs_through_the_commands_a_person_would_type() {
         assert_eq!(document["memory"]["version"], 3, "{document}");
         assert_eq!(stock.bytes(), honest, "{argv:?} wrote to the log");
     }
+}
+
+// --------------------------------------------------------------------------- the walkthrough a reader follows
+//
+// README §1.3 is a claim about this binary: nine commands, each with its numbers written beside it. Those numbers
+// are the only reason the section is worth reading — a walkthrough that has drifted from the build teaches a
+// person to distrust the build — so the sequence is asserted whole rather than sampled. `examples/ledger.uar` is
+// the document the README prints, checked in so a reader runs the walkthrough instead of retyping it.
+
+#[test]
+fn the_readme_walkthrough_runs_command_by_command() {
+    let book = ledger();
+    let stock = Stock::new("walkthrough");
+    let dir = stock.text();
+
+    // 1 — open an account. The body mints the row, fills its name and returns it; nothing here seeds the store.
+    let opened = Run::of(&[
+        "run",
+        &book,
+        "open_account",
+        "name=Rent",
+        "--as",
+        "keeper",
+        "--state",
+        &dir,
+        "--json",
+    ]);
+    assert_eq!(opened.code, ACCEPTED, "stderr said {}", opened.err);
+    let rent = opened.document();
+    assert_eq!(rent["lifecycle"]["verdict"], "fresh", "{rent}");
+    assert_eq!(
+        rent["columns"][0]["column"],
+        "ledger.field.open_account.out0.name"
+    );
+    assert_eq!(answers(&rent, 0), ["Rent"], "the body's `return` answered");
+    assert_eq!(
+        (
+            rent["state"]["objects"].as_i64(),
+            rent["state"]["links"].as_i64()
+        ),
+        (Some(1), Some(0))
+    );
+    assert_eq!(rent["memory"]["version"], 1);
+    assert_eq!(
+        rent["memory"]["written"]["records"], 2,
+        "one create, one set"
+    );
+    assert_eq!(rent["memory"]["written"]["frame_bytes"], 89, "{rent}");
+
+    // 2 — post an entry. Two records for the row, two for the link, and the account's total moves because the
+    // Dependency Engine decided it did — the `because` line the README quotes is the engine's own sentence.
+    let posted = Run::of(&[
+        "run",
+        &book,
+        "post_entry",
+        "account_name=Rent",
+        "memo=flat",
+        "amount=1200",
+        "--as",
+        "keeper",
+        "--state",
+        &dir,
+        "--json",
+    ]);
+    assert_eq!(posted.code, ACCEPTED, "stderr said {}", posted.err);
+    let credit = posted.document();
+    assert_eq!(
+        answers(&credit, 0),
+        ["1200"],
+        "`sum(holds.amount)`, read back"
+    );
+    assert_eq!(credit["memory"]["version"], 2);
+    assert_eq!(credit["memory"]["written"]["records"], 4, "{credit}");
+    assert_eq!(
+        credit["memory"]["written"]["derived"], 1,
+        "a derived answer is journalled as a fact about the write, never as a stored cell"
+    );
+    assert_eq!(credit["memory"]["reactive"]["reached"], 1);
+    assert!(
+        credit["memory"]["reactive"]["why"][0]
+            .as_str()
+            .is_some_and(|why| why.starts_with("derived 'ledger.prop.account.balance'")),
+        "{}",
+        credit["memory"]["reactive"]["why"]
+    );
+    let log = stock.bytes();
+
+    // 3 — a frame paints the number a different process wrote, and costs the log nothing.
+    let painted = Run::of(&["ui", &book, "--state", &dir, "--view", "book"]);
+    assert_eq!(painted.code, ACCEPTED, "stderr said {}", painted.err);
+    let lines = painted.out_lines();
+    assert_eq!(
+        &lines[..4],
+        [
+            "view book (list) of ledger.unit.account",
+            "  Accounts",
+            "  grid  1 row(s)",
+            "   row                  total",
+        ]
+    );
+    // The row's identity is content-addressed and not this step's subject; the total it carries is.
+    assert!(lines[4].ends_with("1200"), "got {lines:?}");
+    assert_eq!(&lines[5..], ["  [Post entry]", "  1 row(s)"]);
+    assert_eq!(stock.bytes(), log, "showing a state does not change it");
+
+    // 4 — the two refusals the README prints. One is the application's rule, one is the caller's standing; both
+    // are exit 1, both append nothing, and both leave the state exactly as the frame had painted it.
+    for (arguments, code, instruction) in [
+        (
+            vec![
+                "post_entry",
+                "account_name=Rent",
+                "memo=oops",
+                "amount=9999999",
+                "--as",
+                "keeper",
+            ],
+            "UAR018",
+            "TX.VERIFY",
+        ),
+        (
+            vec![
+                "post_entry",
+                "account_name=Rent",
+                "memo=caps",
+                "amount=5",
+                "--as",
+                "reader",
+            ],
+            "UAR012",
+            "CAP.CHECK",
+        ),
+    ] {
+        let mut argv = vec!["run", &book];
+        argv.extend(arguments);
+        argv.extend(["--state", &dir, "--json"]);
+        let run = Run::of(&argv);
+        assert_eq!(run.code, REJECTED, "{argv:?} was accepted: {}", run.out);
+        let document = run.document();
+        assert_eq!(document["status"], "refused", "{document}");
+        assert_eq!(document["trap"]["code"], code, "{document}");
+        assert_eq!(document["trap"]["instruction"], instruction, "{document}");
+        assert_eq!(
+            document["trap"]["location"], "operations.post_entry",
+            "{document}"
+        );
+        assert_eq!(
+            document["memory"]["version"], 2,
+            "a refusal takes no version: {document}"
+        );
+        assert_eq!(document["memory"]["written"]["outcome"], "discarded");
+        assert_eq!(document["memory"]["written"]["undo_proved"], true);
+        assert_eq!(stock.bytes(), log, "{argv:?} wrote to the log");
+    }
+
+    // 5 — press the button, which is one session holding the directory across two activations: the operation's
+    // write, then the frame painted from the version that commit reached. 1200 less 80 is 1120.
+    let pressed = Run::of(&[
+        "ui",
+        &book,
+        "--state",
+        &dir,
+        "--view",
+        "book",
+        "--press",
+        "post",
+        "--arg",
+        "account_name=Rent",
+        "--arg",
+        "memo=power",
+        "--arg",
+        "amount=-80",
+        "--as",
+        "keeper",
+        "--json",
+    ]);
+    assert_eq!(pressed.code, ACCEPTED, "stderr said {}", pressed.err);
+    let document = pressed.document();
+    let press = &document["press"];
+    assert_eq!(press["element"], "ledger.element.book.post", "{document}");
+    assert_eq!(press["operation"], "ledger.op.post_entry", "{document}");
+    assert_eq!(press["status"], "committed", "{press}");
+    assert_eq!(
+        (press["from"].as_i64(), press["to"].as_i64()),
+        (Some(2), Some(3)),
+        "one commit, one version: {press}"
+    );
+    assert_eq!(
+        press["records"], 4,
+        "the footprint `run` staged above: {press}"
+    );
+    assert_eq!(press["frame_bytes"], 166, "{press}");
+    assert_eq!(
+        press["reached"], 1,
+        "and it reached the row the frame shows"
+    );
+    assert_eq!(
+        press["invalidated"], 0,
+        "a cold process had no cached answer to drop"
+    );
+    assert_eq!(
+        document["frame"]["lines"][2]["rows"][0][2], " 1120",
+        "{document}"
+    );
+
+    // 6 — the session closed. Every number in the block is the log's, so each is checked against the file, and
+    // the file is checked to have grown by appending — a press that rewrote history would be `ui` reaching
+    // state by a route of its own.
+    let closed = &press["closed"];
+    assert_eq!(closed["version"], 3, "{closed}");
+    assert_eq!(closed["commits"], 3, "{closed}");
+    assert_eq!(
+        closed["discarded"], 0,
+        "the commit decided every record: {closed}"
+    );
+    let after = stock.bytes();
+    assert_eq!(
+        closed["journal_bytes"].as_u64(),
+        Some(after.len() as u64),
+        "the report states the size of the log the file holds: {closed}"
+    );
+    assert_eq!(
+        &after[..log.len()],
+        &log[..],
+        "a press appended; it did not rewrite"
+    );
+    let checkpoint = closed["checkpoint"]
+        .as_str()
+        .expect("an orderly close names its recovery point");
+    assert!(
+        Path::new(checkpoint).exists(),
+        "the checkpoint the report names is not on disk: {checkpoint}"
+    );
+    assert_eq!(closed["policy"]["on_abort"], "clone", "{closed}");
+    assert_eq!(closed["policy"]["shutdown_required"], Value::Bool(false));
+    assert_eq!(
+        press["state"]["digest"], closed["digest"],
+        "a close and the press beside it disagree about the same state: {closed}"
+    );
+
+    // 7 — the next process takes that checkpoint and replays nothing, which is the whole of what closing buys.
+    let remembered = Run::of(&["memory", &book, "--state", &dir, "--json"]).document();
+    assert_eq!(remembered["status"], "verified", "{remembered}");
+    assert_eq!(remembered["lifecycle"]["verdict"], "current");
+    assert_eq!(
+        (
+            remembered["journal"]["version"].as_i64(),
+            remembered["journal"]["commits"].as_i64(),
+            remembered["journal"]["records"].as_i64(),
+            remembered["journal"]["bytes"].as_i64()
+        ),
+        (Some(3), Some(3), Some(10), Some(469)),
+        "{remembered}"
+    );
+    assert_eq!(remembered["journal"]["sequence"], "unbroken");
+    assert_eq!(remembered["recovery"]["checkpoint"], checkpoint);
+    assert_eq!(remembered["recovery"]["replayed"], 0, "{remembered}");
+    assert_eq!(remembered["state"]["digest"], closed["digest"]);
+    let last = remembered["history"][2]["records"]
+        .as_array()
+        .expect("the third transaction is the press");
+    for wanted in [
+        "create entry-2",
+        "set entry-2.amount = -80",
+        "link account-1-holds->entry-2",
+    ] {
+        assert!(last.contains(&serde_json::json!(wanted)), "{last:?}");
+    }
+
+    // 8 — and the store yields only to a confirmation naming its own application. The README's numbers are the
+    // same ones: 469 bytes of journal and the one checkpoint the press wrote.
+    let misnamed = Run::of(&["erase", "--state", &dir, "--confirm", "shop", "--json"]);
+    assert_eq!(misnamed.code, REJECTED, "stderr said {}", misnamed.err);
+    let refused = misnamed.document();
+    assert_eq!(refused["status"], "not erased", "{refused}");
+    assert_eq!(refused["failure"]["code"], "UAR034", "{refused}");
+    assert_eq!(
+        stock.bytes(),
+        after,
+        "a name the header contradicts costs no byte"
+    );
+    let gone = Run::of(&["erase", "--state", &dir, "--confirm", "ledger", "--json"]);
+    assert_eq!(gone.code, ACCEPTED, "stderr said {}", gone.err);
+    let erased = gone.document();
+    assert_eq!(erased["status"], "erased");
+    assert_eq!(
+        erased["erased"]["app"],
+        format!("{:#018x}", app_fingerprint("ledger")),
+        "{erased}"
+    );
+    assert_eq!(erased["erased"]["journal_bytes"].as_u64(), Some(469));
+    assert_eq!(erased["erased"]["checkpoints"], 1, "{erased}");
+    assert!(!stock.journal().exists(), "the journal is gone");
+    assert!(stock.files().is_empty(), "{:?}", stock.files());
 }
 
 // --------------------------------------------------------------------------- a key the log remembers
