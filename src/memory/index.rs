@@ -70,6 +70,7 @@ use crate::memory::error::{Error, Kind};
 use crate::memory::graph::Graph;
 use crate::memory::record::{Binding, Record};
 use crate::memory::region::Region;
+use crate::memory::schema::Schema;
 use crate::value::Value;
 
 /// Leads an encoded index, so a buffer that is not one is refused rather than read as empty.
@@ -291,6 +292,70 @@ impl Indexes {
             ),
         ))
     }
+
+    /// Name the first two live instances that hold one value of a property the definition declared unique.
+    ///
+    /// This is the duplicate primitive the uniqueness rule is enforced with, and it makes no change to
+    /// anything: it reads a graph and answers. That it takes a [`Graph`] rather than consulting [`holders`]
+    /// of its own is the point — the caller passes whichever graph it is deciding about, so the committed
+    /// state, the working state and a hypothetical future state are the same question asked three times.
+    ///
+    /// The three semantics of the declaration fall out of how the state is stored rather than needing a rule
+    /// each:
+    ///
+    /// | the case | why no clash is reported |
+    /// |---|---|
+    /// | an optional property that is absent | absence is the *absence of a cell*, so there is no value here to compare |
+    /// | an instance that was erased | erasing removes its cells, so the value stops being held by anybody |
+    /// | two units declaring the same property name | the key is the field identity, which each declaration mints separately |
+    ///
+    /// Values are compared by the same digest [`build`] keys [`holders`] by, so "the same value" means here
+    /// exactly what it means to an index lookup — including that a decimal recorded as `12.50` does
+    /// not collide with `12.5`. The scan runs in the identity order `listed_cells` arrives in, so the pair
+    /// reported is the same pair in every process.
+    ///
+    /// [`holders`]: Indexes::holders
+    /// [`build`]: Indexes::build
+    pub fn clash(graph: &Graph, schema: &Schema) -> Result<Option<Clash>, Error> {
+        // One entry per contested value, holding whoever took it first. `listed_cells` arrives sorted, so the
+        // first insertion is the lower identity and the second is the higher.
+        let mut taken: HashMap<(SymbolId, u64), ObjId> = HashMap::new();
+        for (obj, field, value) in graph.listed_cells() {
+            let Some(declared) = schema.field(field) else {
+                continue;
+            };
+            if !declared.unique {
+                continue;
+            }
+            let key = key_of(value, "index")?;
+            if let Some(first) = taken.insert((field, key), obj) {
+                return Ok(Some(Clash {
+                    field,
+                    path: declared.path.clone(),
+                    value: value.clone(),
+                    holders: (first, obj),
+                }));
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// One property the definition declared unique, held by two live instances.
+///
+/// The pair rather than the count: a caller refusing a write has to say *which* instances already disagree, and
+/// the first two is everything a person needs in order to go and change one of them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Clash {
+    /// The field identity both instances hold the contested value under.
+    pub field: SymbolId,
+    /// The declaration path, carried so a report can name the property without the definition in hand — the
+    /// same reason [`Declared::path`](crate::memory::Declared::path) exists.
+    pub path: Box<str>,
+    /// The value two instances hold.
+    pub value: Value,
+    /// The two live instances, in identity order.
+    pub holders: (ObjId, ObjId),
 }
 
 /// The one answer the log proves for one idempotency key.

@@ -7,7 +7,7 @@
 //! application's* state survives — so every identity here comes from the compiled `examples/shop.uar`, and
 //! every refusal is met through the public [`Store`] surface rather than a helper that reaches inside.
 //!
-//! Five promises, each with its own test:
+//! Six promises, each with its own test:
 //!
 //! * **replay** — a directory holds a history, and opening it produces exactly the state that was
 //!   committed: the same instances, the same field values, the same edge attributes, and an allocation
@@ -23,7 +23,11 @@
 //! * **derived data stays derived** — the indexes a restart needs are rebuilt from the state, and the
 //!   directory holds a journal plus checkpoints and no cache, no index and no UI tree;
 //! * **a migration is a record** — a carried directory differs from the one it started as only by what the log
-//!   appended, and a step that cannot be walked appends nothing at all, so the state keeps digesting as it did.
+//!   appended, and a step that cannot be walked appends nothing at all, so the state keeps digesting as it did;
+//! * **one writer per directory, this process included** — a claim cannot decide which of two counted handles
+//!   appends next, so each directory carries a writer slot. An append holds it for its whole decision, a repairing
+//!   open holds it across the repair, a reader never asks for it and never needs to, and no two directories share
+//!   one queue.
 //!
 //! §E's integrity checks, §5's steps 5, 8 and 10 and §8E's migration rows are what these map onto. `tests/cli.rs`
 //! covers the same ground across two processes; this file covers the byte-level accidents a single process cannot
@@ -53,9 +57,9 @@ use uar::identity::{AppVersion, ObjId, SymbolId};
 use uar::lifecycle::{Opening, expect, retain, startup};
 use uar::memory::codec::MAX_BLOB;
 use uar::memory::{
-    Audit, Error, Graph, Indexes, Integrity, JOURNAL_FILE, Journal, KEEP_CHECKPOINTS, Kind, Reader,
-    Record, Region, STORE_FORMAT, Schema, Scope, Snapshot, Store, StoreHeader, Writer, crc32,
-    fingerprint,
+    Audit, Error, Graph, Indexes, Integrity, JOURNAL_FILE, Journal, KEEP_CHECKPOINTS, Kind,
+    LOCK_FILE, Reader, Record, Region, STORE_FORMAT, Schema, Scope, Snapshot, Store, StoreHeader,
+    Writer, crc32, fingerprint,
 };
 use uar::value::{Timestamp, Value};
 
@@ -113,6 +117,17 @@ impl Scratch {
             .collect();
         names.sort();
         names
+    }
+
+    /// The directory's entries apart from the claim file. Whether `state.uaml` is present once a store has closed
+    /// is the platform's choice — Windows keeps the fixture a released handle left behind, the fallback removes
+    /// its file — so a claim about the *state* a store wrote filters it out. `tests/lock.rs` is where the file
+    /// itself is asserted, and a store that is still open holds it on every platform.
+    fn state(&self) -> Vec<String> {
+        self.files()
+            .into_iter()
+            .filter(|name| name != LOCK_FILE)
+            .collect()
     }
 }
 
@@ -393,7 +408,12 @@ fn a_directory_is_recognized_as_this_application_or_refused() {
         store.is_clean(),
         "an initialized store has no write set to lose"
     );
-    assert_eq!(shop.scratch.files(), vec![JOURNAL_FILE.to_string()]);
+    // The claim is held here, so its file is in the directory on every platform; it holds no state, which is what
+    // the rest of this assertion is about.
+    assert_eq!(
+        shop.scratch.files(),
+        vec![JOURNAL_FILE.to_string(), LOCK_FILE.to_string()]
+    );
 
     // Absence is not a refusal: a directory that contradicts nothing is one to initialize.
     let empty = Scratch::new("recognize-empty");
@@ -407,9 +427,9 @@ fn a_directory_is_recognized_as_this_application_or_refused() {
     Store::open_or_create(empty.path(), &header)
         .expect("an existing store is opened, not replaced");
     assert_eq!(
-        empty.files(),
+        empty.state(),
         vec![JOURNAL_FILE.to_string()],
-        "resuming a store writes no new files"
+        "resuming a store writes no new state"
     );
     let error = refuse(
         Store::create(empty.path(), &header),
@@ -581,6 +601,93 @@ fn the_committed_state_comes_back_as_the_exact_state_that_was_made() {
         durable.create(product),
         ObjId::new(product, 3),
         "a restart that reissued an existing identity would silently merge two rows"
+    );
+}
+
+#[test]
+fn a_row_erased_and_a_row_added_after_it_come_back_as_two_facts() {
+    // Fix A is a refusal, not a restriction: a store may delete a row and sell another one under the next
+    // number, and both facts have to survive the replay in the order they happened. This is the case a naive
+    // "never create a sequence the log has mentioned" check would break, because the number that came back
+    // round here was never spent on the new row.
+    let (shop, mut store, rows) = Shop::seeded("erase-add");
+    let product = shop.unit("product");
+    let sku = shop.field("product.sku");
+    store.erase(rows.mug);
+    store.commit().expect("the erase is one transaction");
+    let replacement = store.create(product);
+    assert_eq!(
+        replacement,
+        ObjId::new(product, 3),
+        "the new row takes the next number, not the mug's"
+    );
+    store.write(replacement, sku, Value::text("MUG-1"));
+    store
+        .commit()
+        .expect("and the replacement is one transaction");
+    let made = store.digest().expect("the committed state digests");
+
+    let reopened = shop.reopen();
+    assert_eq!(
+        reopened.digest().expect("the log replays to it"),
+        made,
+        "one deletion and one addition replay as the state they made"
+    );
+    assert_eq!(reopened.members(product), vec![rows.cup, replacement]);
+    assert!(
+        !reopened.exists(rows.mug),
+        "the erased row does not come back"
+    );
+    assert_eq!(
+        reopened.state().next_sequence(product),
+        4,
+        "and the mark still remembers the number the erased row wore"
+    );
+    assert_eq!(
+        shop.holds(&reopened, "product.sku", replacement),
+        Some(Value::text("MUG-1")),
+        "a re-used sku *value* is legal; only the identity may not be re-used"
+    );
+}
+
+#[test]
+fn replay_refuses_a_log_that_mints_an_erased_identity_again() {
+    // The vulnerability, met through the public surface. A frame appended behind a real erase carries the
+    // erased identity — what a spliced log, a duplicated transaction or a lost commit boundary looks like from
+    // the writer's side. The log has no opinion: it stores bytes. Only replay can tell that this create is not
+    // a new fact, and before Fix A it accepted, reviving a row whose cells, edges and every record behind it
+    // still describe a different instance.
+    let (shop, mut store, rows) = Shop::seeded("revived");
+    let product = shop.unit("product");
+    store.erase(rows.mug);
+    store.commit().expect("the erase is one transaction");
+    assert_eq!(store.members(product), vec![rows.cup]);
+    assert_eq!(
+        store.state().next_sequence(product),
+        3,
+        "the mug's number is spent while the mug is absent, which is the pair the replay must respect"
+    );
+    drop(store);
+
+    let (mut journal, _) =
+        Journal::attach(&shop.scratch.journal(), &shop.header()).expect("the log is a log");
+    journal
+        .commit(&[Record::create(rows.mug)])
+        .expect("a frame is written whatever it says");
+    let spliced = shop.scratch.bytes().len();
+
+    let error = shop
+        .try_open()
+        .expect_err("and recovery refuses to revive an identity its own log spent");
+    assert_eq!(error.kind, Kind::IdentityReused);
+    assert_eq!(error.kind.code(), code::MEM_IDENTITY_REUSED);
+    assert_eq!(
+        error.site, "recovery",
+        "the replay is what noticed: {error}"
+    );
+    assert!(
+        shop.scratch.bytes().len() == spliced,
+        "a refused open reports the damage and leaves the bytes for someone to decide over"
     );
 }
 
@@ -950,6 +1057,512 @@ fn two_uncoordinated_writers_are_detected_rather_than_interleaved() {
 }
 
 // ---------------------------------------------------------------------------
+// the writer slot
+// ---------------------------------------------------------------------------
+
+// A claim answers *may this process be inside this directory*, and cannot answer *may these two handles in this
+// process append at one moment* — a second `Exclusive` claim on one directory is counted rather than refused,
+// deliberately, because a `Store` is `Clone` so an activation can hand its store down and get it back. The slot
+// is what closes that gap, and the tests below are about the five things it has to be true for: that one
+// directory has one queue whoever arrives at it, that a held admission cannot be detached from that queue, that
+// an append waits for it instead of failing or interleaving, that a repair waits for it too, and that a reader
+// never waits for it and never needs to.
+
+#[test]
+fn one_directory_has_one_writer_slot_whatever_handle_arrived_at_it() {
+    // The slot belongs to the registry entry and not to a guard, which is the whole reason two handles cannot
+    // each keep their own peace about who is next in the log.
+    let (shop, store, _) = Shop::seeded("slot-identity");
+    let mine = store.slot();
+    assert!(
+        mine.is_same(&store.clone().slot()),
+        "a cloned handle serves the same directory, so it queues on the same slot"
+    );
+
+    let carried = store.slot();
+    let second = shop.reopen();
+    assert!(
+        carried.is_same(&second.slot()),
+        "and a handle opened again by path is the same directory, not a second queue"
+    );
+
+    let (other, other_store, _) = Shop::seeded("slot-identity-elsewhere");
+    assert!(
+        !mine.is_same(&other_store.slot()),
+        "a different directory is a different queue"
+    );
+    assert!(
+        other_store.slot().is_same(&other.reopen().slot()),
+        "which its own handles agree about in the same way"
+    );
+}
+
+#[test]
+fn an_admission_carried_from_one_handle_binds_another_handles_append() {
+    // Identity and lifetime, asked the only way they can be proved: an admission taken on one handle, held while
+    // that handle is gone, and then used by a second handle of the same directory. The entry that carries the
+    // slot cannot be retired while the admission lives, because the admission keeps the `Lock` alive — so the
+    // coordinator an append is ordered against is the one the directory currently has, never a stale one.
+    let (shop, holder, rows) = Shop::seeded("slot-carried");
+    let mut served = shop.reopen();
+    let carried_slot = holder.slot();
+    let admission = carried_slot.hold();
+    assert!(
+        admission.is_of(&served.slot()),
+        "the queue is the directory's, so another handle of it recognises the hold"
+    );
+
+    drop(holder);
+    served.write(rows.mug, shop.field("product.stock"), Value::Int(14));
+    let believed = served.version();
+    let commit = served
+        .commit_held(&admission, believed)
+        .expect("the carried admission is the one this append is ordered by");
+    assert_eq!(commit.records, 1);
+    assert_eq!(commit.expects, believed);
+    drop(admission);
+    drop(served);
+
+    let reopened = shop.reopen();
+    assert_eq!(reopened.version(), 2);
+    assert_eq!(reopened.commits(), 2, "one frame, and the log opens");
+}
+
+#[test]
+fn an_admission_from_another_directory_is_refused_rather_than_written_under() {
+    // An `Ok` from `commit_held` means *this* store's log got the frame. An admission borrowed from somewhere
+    // else could not mean that even while it was free, so the mismatch is refused rather than trusted.
+    let (_, holder, _) = Shop::seeded("slot-foreign");
+    let (elsewhere, mut other, other_rows) = Shop::seeded("slot-foreign-elsewhere");
+    let quiet = elsewhere.scratch.bytes();
+    let foreign = holder.slot();
+    let borrowed = foreign.hold();
+
+    other.write(
+        other_rows.mug,
+        elsewhere.field("product.stock"),
+        Value::Int(3),
+    );
+    let outcome = other.commit_held(&borrowed, other.version());
+    drop(borrowed);
+    let error = refuse(outcome, "committing under a borrowed admission");
+    assert_eq!(error.kind, Kind::InUse);
+    assert_eq!(error.kind.code(), code::MEM_STORE_LOCKED);
+    assert_eq!(error.site, "lock");
+    assert!(error.detail.contains("different directory"), "{error}");
+    assert!(
+        error.kind.is_caller_fault(),
+        "nothing is wrong with either store, which is why asking again is the remedy"
+    );
+    assert_eq!(
+        elsewhere.scratch.bytes(),
+        quiet,
+        "a refusal writes nothing, anywhere"
+    );
+
+    // The same store commits the moment an admission of its *own* queue is handed to it.
+    let own = other.slot();
+    let held = own.hold();
+    other
+        .commit_held(&held, other.version())
+        .expect("its own queue, held, is enough");
+    drop(held);
+    drop(holder);
+    assert_eq!(
+        elsewhere.reopen().version(),
+        2,
+        "and it went to the log the handle serves"
+    );
+}
+
+#[test]
+fn a_second_handles_append_waits_for_the_held_slot_instead_of_interleaving() {
+    // Blocking rather than refusing is the design: the handle that arrives second still gets to make its frame,
+    // and it is the *order* that the slot decides. Without it both appends would succeed and the log would hold
+    // two frames claiming one version — which is `two_uncoordinated_writers_are_detected_rather_than_interleaved`
+    // above, and detection after the bytes are written.
+    let (shop, store, rows) = Shop::seeded("slot-order");
+    let mut rival = shop.reopen();
+    let quiet = shop.scratch.bytes();
+    let queue = store.slot();
+    let held = queue.hold();
+    assert!(
+        store.slot().try_hold().is_none(),
+        "the queue really is occupied while the admission lives"
+    );
+
+    let stock = shop.field("product.stock");
+    let mug = rows.mug;
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let writer = std::thread::spawn(move || {
+        rival.write(mug, stock, Value::Int(21));
+        let outcome = rival.commit();
+        sender
+            .send((outcome, rival.version(), rival.commits()))
+            .expect("the waiting thread is still here")
+    });
+
+    assert!(
+        receiver
+            .recv_timeout(std::time::Duration::from_millis(300))
+            .is_err(),
+        "the append is waiting rather than racing, and rather than failing"
+    );
+    assert_eq!(
+        shop.scratch.bytes(),
+        quiet,
+        "and waiting cost the log nothing"
+    );
+
+    drop(held);
+    let (outcome, version, commits) = receiver
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("released, it runs");
+    writer.join().expect("the writer finished");
+    assert_eq!(
+        version, 2,
+        "and it made the frame it came to make: {outcome:?}"
+    );
+    assert_eq!(commits, 2);
+
+    let reopened = shop.reopen();
+    assert_eq!(reopened.commits(), 2, "one version each, in order");
+    assert_eq!(
+        shop.holds(&reopened, "product.stock", mug)
+            .expect("the stock is there"),
+        Value::Int(21)
+    );
+}
+
+#[test]
+fn a_torn_tail_waits_for_the_slot_it_would_otherwise_trample() {
+    // A tail is only torn while an append is in flight, and repairing one means truncating the file. So the
+    // opening that may repair takes the directory's slot across its recovery, and a reader never does — it
+    // reports the tail and leaves it, which is the difference between the two doors.
+    let (shop, store, _) = Shop::seeded("slot-repair");
+    let honest = shop.scratch.bytes();
+    let (start, len) = last_frame(&honest);
+    // The length prefix has to come too: a tail that starts inside a body reads as a broken frame, and a
+    // broken frame refuses the open instead of being the accident a repair is allowed to settle.
+    let frame = &honest[start..];
+    assert_eq!(frame.len(), 8 + len, "length, body, checksum");
+    let mut torn = honest.clone();
+    torn.extend_from_slice(&frame[..frame.len() / 2]);
+    assert!(torn.len() > honest.len(), "the tail is bytes on the file");
+    shop.scratch.set_bytes(&torn);
+
+    let queue = store.slot();
+    let held = queue.hold();
+    let dir = shop.scratch.path().to_path_buf();
+    let header = shop.header();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let opener = std::thread::spawn(move || {
+        let opened = Store::open(&dir, &header);
+        let said = opened.as_ref().map(|store| store.version()).ok();
+        let blamed = opened.as_ref().err().map(|error| error.kind);
+        sender
+            .send((said, blamed))
+            .expect("the opener is still here");
+        opened.map(|store| store.recovery().torn.clone())
+    });
+
+    // A reader needs no queue: it came to look, and a report is worthless if a commit can silence it.
+    let watching = Store::open_shared(shop.scratch.path(), &shop.header())
+        .expect("a shared opening does not wait for a writer");
+    assert_eq!(
+        watching.version(),
+        1,
+        "the frames before the tail still stand"
+    );
+    assert!(
+        watching.recovery().torn.is_some(),
+        "and the tail is in the report: {:?}",
+        watching.recovery()
+    );
+    assert_eq!(
+        shop.scratch.bytes(),
+        torn,
+        "reading a directory is not repairing it, even where repairing is possible"
+    );
+    assert!(
+        watching.slot().is_same(&store.slot()),
+        "the reader names the same queue it refused to take"
+    );
+    drop(watching);
+
+    assert!(
+        receiver
+            .recv_timeout(std::time::Duration::from_millis(300))
+            .is_err(),
+        "a writing opening waits, because its repair would delete the append it is waiting for"
+    );
+    assert_eq!(shop.scratch.bytes(), torn, "and waiting truncated nothing");
+
+    drop(held);
+    let (said, blamed) = receiver
+        .recv_timeout(std::time::Duration::from_secs(30))
+        .expect("released, it recovers");
+    assert_eq!(
+        said,
+        Some(1),
+        "the log it opened is the one the frames prove: {blamed:?}"
+    );
+    let repaired = opener.join().expect("the opener finished");
+    assert!(
+        repaired
+            .expect("and it got a store")
+            .expect("a torn tail is reported, not hidden")
+            .contains("remains of a transaction"),
+        "and it says what it did"
+    );
+    assert_eq!(
+        shop.scratch.bytes(),
+        honest,
+        "repaired where repairing is allowed, which is after the slot was its"
+    );
+}
+
+#[test]
+fn a_reader_beside_a_writing_thread_believes_whole_frames_and_changes_nothing() {
+    // The slot orders writers; readers deliberately never queue behind one, so a read can genuinely meet a
+    // journal mid-append. Three things have to be true anyway, and this test is about all three: a reader
+    // believes a frame only as far as that frame proves itself, it has no power to repair or mutate, and a
+    // store nobody repaired is still a store the next opening can believe.
+    //
+    // The writing handle claims the directory first and keeps its claim, which is the order the claim matrix
+    // allows: readers may join a directory a writer has claimed, while a writer may not walk in behind a
+    // report it would move.
+    let (shop, store, rows) = Shop::seeded("reader-beside-appends");
+    let stock = shop.field("product.stock");
+    let mug = rows.mug;
+
+    let appends = 24u64;
+    // `progress` is how many frames the writer has had acknowledged, and `rounds` how many the reader has
+    // finished. The reader's claim to the same directory is what makes the interleaving real, and the writer
+    // waits for its first round so the two threads overlap rather than queue.
+    let progress = std::sync::Arc::new(AtomicUsize::new(0));
+    let rounds = std::sync::Arc::new(AtomicUsize::new(0));
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let log = Store::journal_path(shop.scratch.path());
+
+    let reader_dir = shop.scratch.path().to_path_buf();
+    let reader_header = shop.header();
+    let reader_progress = std::sync::Arc::clone(&progress);
+    let reader_rounds = std::sync::Arc::clone(&rounds);
+    let reader_done = std::sync::Arc::clone(&done);
+    let reader = std::thread::spawn(move || {
+        let mut whole = 0usize;
+        let mut mid_append = 0usize;
+        let mut grew = 0usize;
+        let mut torn = 0usize;
+        let mut refused: Vec<String> = Vec::new();
+        let mut best = 0u64;
+        let mut last_length = 0u64;
+        while !reader_done.load(Ordering::Relaxed) {
+            // Where the writer had got to before this read began, so a round that believes more than that
+            // met an append in flight rather than a log that had already settled.
+            let written = reader_progress.load(Ordering::Relaxed) as u64;
+            let outcome = Store::open_shared(&reader_dir, &reader_header);
+            reader_rounds.fetch_add(1, Ordering::Relaxed);
+            match outcome {
+                Ok(watching) => {
+                    assert!(
+                        !watching.writes(),
+                        "a report opened the reading door, so it holds no power to repair"
+                    );
+                    let version = watching.version();
+                    assert!(
+                        version <= 1 + appends,
+                        "a read cannot invent a version: {version}"
+                    );
+                    assert!(
+                        version >= best,
+                        "the log the reader was shown never got shorter: {version} after {best}"
+                    );
+                    best = version;
+                    assert_eq!(
+                        watching.commits() as u64,
+                        version,
+                        "every version a shared opening reports is a frame that proved itself"
+                    );
+                    let length = fs::metadata(&log).expect("the log is there").len();
+                    assert!(
+                        watching.journal_bytes() <= length,
+                        "it counts only bytes it read, never the whole file by assumption"
+                    );
+                    if watching.recovery().torn.is_some() {
+                        assert!(
+                            length > watching.journal_bytes(),
+                            "a tail is reported and left standing, not quietly truncated"
+                        );
+                        torn += 1;
+                    }
+                    watching
+                        .digest()
+                        .expect("and the state they made is a state that digests");
+                    assert!(
+                        length >= last_length,
+                        "a log only grows, and a reader with the power to repair would have shrunk it: \
+                         {length} after {last_length}"
+                    );
+                    last_length = length;
+                    whole += 1;
+                    // The writer was still working when this round began, so the log this handle believed is
+                    // an in-flight one — and if it believed more frames than had been acknowledged when the
+                    // round started, the append landed while the read was open.
+                    if version >= 2 && written < appends {
+                        mid_append += 1;
+                    }
+                    if version > written + 1 {
+                        grew += 1;
+                    }
+                }
+                Err(error) => refused.push(format!("{}: {}", error.kind.code(), error.detail)),
+            }
+        }
+        (
+            whole,
+            mid_append,
+            grew,
+            torn,
+            refused,
+            Store::open_shared(&reader_dir, &reader_header),
+        )
+    });
+
+    let writer_progress = std::sync::Arc::clone(&progress);
+    let writer_rounds = std::sync::Arc::clone(&rounds);
+    let writer = std::thread::spawn(move || {
+        while writer_rounds.load(Ordering::Relaxed) == 0 {
+            std::thread::yield_now();
+        }
+        let mut store = store;
+        for count in 1..=appends as i64 {
+            store.write(mug, stock, Value::Int(count));
+            store
+                .commit()
+                .expect("each append is one transaction of its own");
+            writer_progress.store(count as usize, Ordering::Relaxed);
+        }
+        (
+            store.version(),
+            store.commits(),
+            store.digest().expect("the committed state digests"),
+        )
+    });
+
+    let (version, commits, digest) = writer
+        .join()
+        .expect("the writer did not panic and every append was its own transaction");
+    done.store(true, Ordering::Relaxed);
+    let (whole, mid_append, grew, torn, refused, after) =
+        reader.join().expect("the reader finished");
+
+    assert_eq!(version, 1 + appends, "every append is in the log");
+    assert_eq!(
+        commits as u64,
+        1 + appends,
+        "the seed plus one frame each, and none doubled"
+    );
+    assert!(rounds.load(Ordering::Relaxed) > 1, "the reader ran too");
+    assert!(
+        mid_append > 0,
+        "at least one read met an unfinished log: {whole} clean rounds, {grew} that watched it grow, \
+         {torn} reporting a tail, refusals {refused:?}"
+    );
+
+    // A refusal, if the scheduler produced one, is about a tail that has since been settled: the same door,
+    // asked again once nobody was appending, admits a reader and shows the writer's whole log.
+    let settled = after.expect("a reader is admitted once the appends are done");
+    assert_eq!(settled.version(), version);
+    assert_eq!(
+        settled.commits(),
+        commits,
+        "no append was lost and none was doubled"
+    );
+    assert_eq!(
+        settled.digest().expect("the final state digests"),
+        digest,
+        "and it is the state the writer committed"
+    );
+    assert!(
+        settled.recovery().torn.is_none(),
+        "nobody left a half frame behind: {:?}",
+        settled.recovery()
+    );
+    assert_eq!(
+        shop.holds(&settled, "product.stock", mug)
+            .expect("the last write is there"),
+        Value::Int(appends as i64)
+    );
+}
+
+#[test]
+fn two_directories_have_two_queues_and_neither_waits_for_the_other() {
+    // One slot per directory, keyed on the canonical path and retired with this process's claim. A queue that
+    // outlived its directory, or spanned two of them, would make a busy store the reason another one stalled.
+    let (one, store_one, _) = Shop::seeded("queue-one");
+    let (two, mut store_two, rows_two) = Shop::seeded("queue-two");
+    let quiet_one = one.scratch.bytes();
+    let stock = two.field("product.stock");
+
+    let queue_one = store_one.slot();
+    let held = queue_one.hold();
+    assert!(store_one.slot().try_hold().is_none());
+    assert!(
+        store_two.slot().try_hold().is_some(),
+        "the second directory is nobody's business"
+    );
+
+    store_two.write(rows_two.mug, stock, Value::Int(6));
+    store_two
+        .commit()
+        .expect("and its commit runs while the first directory's queue is occupied");
+    assert_eq!(store_two.version(), 2);
+    assert_eq!(
+        one.scratch.bytes(),
+        quiet_one,
+        "nothing about the second directory touched the first"
+    );
+
+    drop(held);
+    assert!(
+        store_one.slot().try_hold().is_some(),
+        "and releasing hands the first queue back to whoever asks next"
+    );
+}
+
+#[test]
+fn a_released_slot_and_a_released_claim_are_the_same_event() {
+    // Nothing has to be remembered about the order of two drops, because a slot is not a second resource: the
+    // admission keeps the claim's entry alive, and the entry's release is the claim's.
+    let (shop, store, rows) = Shop::seeded("slot-release");
+    let stock = shop.field("product.stock");
+    let mug = rows.mug;
+    let queue = store.slot();
+    let admission = queue.hold();
+    drop(store);
+    assert!(
+        shop.scratch.files().iter().any(|name| name == LOCK_FILE),
+        "the directory is still ours while the admission lives"
+    );
+    let watcher = Store::open_shared(shop.scratch.path(), &shop.header())
+        .expect("and a reader can still be admitted to it");
+    assert!(admission.is_of(&watcher.slot()));
+    drop(watcher);
+    drop(admission);
+
+    // From here the claim is this process's to take again, and a write through a fresh handle proves the queue
+    // it was released with is empty rather than left locked.
+    let mut reopened = shop.reopen();
+    reopened.write(mug, stock, Value::Int(8));
+    reopened
+        .commit()
+        .expect("a released slot is a free slot, not a stranded one");
+    assert_eq!(shop.reopen().version(), 2);
+}
+
+// ---------------------------------------------------------------------------
 // checkpoints
 // ---------------------------------------------------------------------------
 
@@ -1268,14 +1881,14 @@ fn the_derived_answers_are_rebuilt_on_open_and_are_never_written_down() {
     let bought = shop.symbol("shop.rel.bought");
     store
         .checkpoint()
-        .expect("so the directory holds both kinds of file");
+        .expect("so the directory holds every kind of file it can");
     let files = shop.scratch.files();
-    assert_eq!(files.len(), 2, "{files:?}");
+    assert_eq!(files.len(), 3, "{files:?}");
     assert!(
         files
             .iter()
-            .all(|name| name == JOURNAL_FILE || name.starts_with("snapshot-")),
-        "a store directory holds its journal and its checkpoints: {files:?}"
+            .all(|name| name == JOURNAL_FILE || name.starts_with("snapshot-") || name == LOCK_FILE),
+        "a store directory holds its journal, its checkpoints and its claim: {files:?}"
     );
     assert!(
         !files
@@ -1906,7 +2519,7 @@ fn a_step_that_cannot_be_walked_costs_the_state_nothing_at_all() {
 
 #[test]
 fn every_reserved_memory_code_fires_from_a_store_operation() {
-    // `code.rs` reserves `UAR030`–`UAR045` and promises this file triggers each one. The band is also
+    // `code.rs` reserves `UAR030`–`UAR048` and promises this file triggers each one. The band is also
     // audited from the other end: no scenario may report a code that belongs to another subsystem, and the
     // list must be one contiguous run of runtime codes — a store that blamed the execution engine for a
     // journal problem would send a person to the wrong directory.
@@ -2116,6 +2729,28 @@ fn every_reserved_memory_code_fires_from_a_store_operation() {
         "a transaction refused for its size never reaches the file"
     );
 
+    // UAR047: somebody is already inside the directory. A reporting handle of this process's own is enough to
+    // trigger the refusal, because a writer arriving behind a reader would move the state that reader is in the
+    // middle of describing; `tests/lock.rs` is where the same refusal is proven between two real processes.
+    let (band, writer) = Shop::fresh("band-claimed");
+    drop(writer);
+    let mut reader = Store::open_shared(band.scratch.path(), &band.header())
+        .expect("a store this process built can be opened to be reported");
+    fired.push((
+        code::MEM_STORE_LOCKED,
+        Store::open(band.scratch.path(), &band.header())
+            .expect_err("and while it is being reported it cannot also be written"),
+    ));
+
+    // UAR048: the other refusal belongs to the caller, and says how to fix it.
+    fired.push((
+        code::MEM_READ_ONLY,
+        reader
+            .checkpoint()
+            .expect_err("a handle opened to read the store writes no snapshot"),
+    ));
+    drop(reader);
+
     // ---- the audit, from both ends ----
     for (reserved, error) in &fired {
         assert_eq!(
@@ -2194,8 +2829,8 @@ fn every_reserved_memory_code_fires_from_a_store_operation() {
     numbers.sort_unstable();
     assert_eq!(
         numbers,
-        (30..=46).collect::<Vec<u32>>(),
-        "the memory band is UAR030 to UAR046 with no gaps"
+        (30..=48).collect::<Vec<u32>>(),
+        "the memory band is UAR030 to UAR048 with no gaps"
     );
     assert!(
         code::MEMORY.windows(2).all(|pair| pair[0] < pair[1]),
@@ -2210,6 +2845,10 @@ fn every_reserved_memory_code_fires_from_a_store_operation() {
         Kind::TypeRefused,
         Kind::ValueUnencodable,
         Kind::RecordTooLarge,
+        // Both locking faults: nothing is damaged, and the caller is the one holding the handle or standing in
+        // line behind somebody else.
+        Kind::ReadOnly,
+        Kind::InUse,
     ] {
         assert!(
             kind.is_caller_fault(),
@@ -2232,4 +2871,133 @@ fn every_reserved_memory_code_fires_from_a_store_operation() {
             "{kind:?} means the bytes or the build, not the caller"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// Relationship integrity: Finding D
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_committed_shop_with_valid_relationships_passes_check_against() {
+    let (shop, store, _rows) = Shop::seeded("relation-valid");
+    let schema = shop.schema();
+    store
+        .check_against(&schema)
+        .expect("the seed is one valid relationship state");
+}
+
+#[test]
+fn a_spliced_edge_on_the_wrong_source_unit_is_refused_at_open() {
+    // An edge linking product→product where wishlist is declared customer→product.
+    let (shop, store, rows) = Shop::seeded("relation-wrong-from");
+    drop(store);
+    let (mut journal, _) =
+        Journal::attach(&shop.scratch.journal(), &shop.header()).expect("the log is a log");
+    journal
+        .commit(&[Record::link(
+            shop.symbol("shop.rel.wishlist"),
+            rows.mug,
+            rows.cup,
+        )])
+        .expect("a frame is appended whatever it says");
+
+    let reopened = shop.reopen();
+    let error = refuse(
+        reopened.check_against(&shop.schema()),
+        "the state holds a product on the from side of wishlist",
+    );
+    assert_eq!(error.kind, Kind::Dangling);
+    assert_eq!(error.kind.code(), code::MEM_EDGE_DANGLING);
+    assert!(error.detail.contains("starts on unit"), "{error}");
+}
+
+#[test]
+fn a_spliced_edge_on_the_wrong_target_unit_is_refused_at_open() {
+    // An edge linking customer→customer where wishlist is declared customer→product.
+    let (shop, store, rows) = Shop::seeded("relation-wrong-to");
+    drop(store);
+    let (mut journal, _) =
+        Journal::attach(&shop.scratch.journal(), &shop.header()).expect("the log is a log");
+    journal
+        .commit(&[Record::link(
+            shop.symbol("shop.rel.wishlist"),
+            rows.ann,
+            rows.bo,
+        )])
+        .expect("a frame is appended");
+
+    let reopened = shop.reopen();
+    let error = refuse(
+        reopened.check_against(&shop.schema()),
+        "the state holds a customer on the to side",
+    );
+    assert_eq!(error.kind, Kind::Dangling);
+    assert!(error.detail.contains("ends on unit"), "{error}");
+}
+
+#[test]
+fn a_cardinality_violation_in_a_spliced_log_is_refused_at_open() {
+    // line_product is n:1 (many lines to one product). Give one line two product edges.
+    let (shop, store, rows) = Shop::seeded("relation-cardinality");
+    drop(store);
+    let (mut journal, _) =
+        Journal::attach(&shop.scratch.journal(), &shop.header()).expect("the log is a log");
+    // rows.line already points to mug via line_product; link it to cup too, which violates n:1.
+    journal
+        .commit(&[Record::link(
+            shop.symbol("shop.rel.line_product"),
+            rows.line,
+            rows.cup,
+        )])
+        .expect("a frame is appended");
+
+    let reopened = shop.reopen();
+    let error = refuse(
+        reopened.check_against(&shop.schema()),
+        "line_product is n:1 so a line may hold only one product edge",
+    );
+    assert_eq!(error.kind, Kind::Dangling);
+    assert!(error.detail.contains("source may hold"), "{error}");
+}
+
+#[test]
+fn a_valid_unlink_and_its_replay_pass_check_against() {
+    // Connect, then unlink — the final graph has no edge for wishlist and is valid.
+    let (shop, mut store, rows) = Shop::seeded("relation-unlink");
+    let wishlist = shop.symbol("shop.rel.wishlist");
+    store.disconnect(wishlist, rows.ann, rows.mug);
+    store.commit().expect("the unlink is journaled");
+    let schema = shop.schema();
+    store
+        .check_against(&schema)
+        .expect("a state without the edge is valid");
+    let reopened = shop.reopen();
+    reopened
+        .check_against(&schema)
+        .expect("and so is the same state after replay");
+}
+
+#[test]
+fn a_cascade_erase_that_removes_edges_replays_into_a_valid_state() {
+    // Erase an instance; its edges are removed by the log's own Unlink records. Reopen: still valid.
+    let (shop, mut store, rows) = Shop::seeded("relation-cascade");
+    store.erase(rows.mug);
+    store
+        .commit()
+        .expect("the erase and its cascading unlinks are one transaction");
+    let schema = shop.schema();
+    store
+        .check_against(&schema)
+        .expect("after the cascade, the remaining edges are valid");
+    drop(store);
+    let reopened = shop.reopen();
+    reopened
+        .check_against(&schema)
+        .expect("a replayed cascade produces a valid graph");
+    assert!(
+        !reopened
+            .state()
+            .linked(shop.symbol("shop.rel.wishlist"), rows.ann, rows.mug,),
+        "the wishlist edge is gone because its target was erased"
+    );
 }

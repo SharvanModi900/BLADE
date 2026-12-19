@@ -50,7 +50,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use uar::diagnostic::code;
 use uar::execution::{Host, Runtime};
 use uar::lifecycle::{Failure, Opening, Verdict, expect, shutdown, startup};
-use uar::memory::{STORE_FORMAT, Store, StoreHeader};
+use uar::memory::{LOCK_FILE, STORE_FORMAT, Store, StoreHeader};
 use uar::value::Value as Literal;
 
 const ACCEPTED: i32 = 0;
@@ -374,11 +374,20 @@ fn a_directory_that_is_not_there_is_fresh_only_to_the_command_that_acts() {
     ]);
     assert_eq!(made.code, ACCEPTED, "stderr said {}", made.err);
     assert_eq!(verdict(&made.document())["verdict"], "fresh");
-    assert_eq!(
-        std::fs::read_dir(acting.path()).expect("made").count(),
-        1,
-        "and exactly one file: the journal, not a checkpoint nobody asked for"
-    );
+    // Exactly one state file: the journal, and no checkpoint nobody asked for. A claim is a handle's name rather
+    // than state, so it is filtered here — `tests/lock.rs` is where the file itself is asserted.
+    let entries: Vec<String> = std::fs::read_dir(acting.path())
+        .expect("made")
+        .map(|entry| {
+            entry
+                .expect("one readable entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .filter(|name| name != LOCK_FILE)
+        .collect();
+    assert_eq!(entries, ["state.uamj"], "a run wrote {entries:?}");
 
     // Two commands, two exit codes and one word. `memory` ran and got an answer about a file; `ui` could not run
     // at all. The codes differing is milestone 3's distinction, and 8D keeps it while making the *verdict* common

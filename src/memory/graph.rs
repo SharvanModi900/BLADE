@@ -49,6 +49,13 @@
 //! because an identity that names two facts over the life of a store makes every journal written against the
 //! first one a lie. One sequence is reusable, and only one: a staged create thrown away by
 //! [`Store::abort`](crate::memory::Store::abort), which never became a committed fact.
+//!
+//! Replay enforces the same policy it reads, refusing a [`Record::Create`] whose identity is `0`, is already
+//! live, or is at or below the mark its unit reached while not being live. The last case is the erased
+//! identity: absence from the members is not evidence that its number came back round, and reviving it would
+//! make the recovered state disagree with every record behind it. A sequence *past* the mark is accepted, so a
+//! forward jump — a log spliced from a store that had allocated further, or an identity handed out by another
+//! writer — still replays and spends everything it passed over.
 
 use std::collections::{HashMap, HashSet};
 
@@ -226,8 +233,24 @@ impl Graph {
                          was lost",
                     ));
                 }
-                let counter = self.next.entry(obj.unit).or_default();
-                *counter = (*counter).max(obj.seq);
+                // The mark, not the members, decide whether a sequence is available. An instance the log
+                // erased is absent from the members and spent all the same, so a create carrying that number
+                // is not a new fact: it is a replay reviving an identity whose cells, edges and every record
+                // written against the original are still in the log behind it. Reading the mark rather than
+                // entering it also keeps a refusal from leaving a zero mark, which the image cannot carry.
+                let reached = self.next.get(&obj.unit).copied().unwrap_or(0);
+                if obj.seq <= reached {
+                    return Err(refused(
+                        record,
+                        Kind::IdentityReused,
+                        &format!(
+                            "sequence {} is at or below the {} this unit has already reached, so this \
+                             identity was spent and the instance it minted is not live",
+                            obj.seq, reached
+                        ),
+                    ));
+                }
+                self.next.insert(obj.unit, obj.seq);
                 self.members.entry(obj.unit).or_default().push(*obj);
             }
             Record::Erase { obj } => {
@@ -837,6 +860,159 @@ mod tests {
             .fold(&Record::create(ObjId::new(product, 0)))
             .expect_err("sequence 0 was never handed out by anything");
         assert_eq!(error.kind, Kind::IdentityReused);
+    }
+
+    #[test]
+    fn replay_refuses_an_erased_identity_coming_back() {
+        // Finding A. The log minted a product, erased it, and then minted it again. The first two records make
+        // the third a lie: the number was spent, and the instance it named went away with its cells, its edges
+        // and every fact recorded against it. Before this check the fold accepted the revival, so a spliced or
+        // duplicated frame resurrected a deleted row and the store opened serving an object its own history
+        // said was gone.
+        let [product, _, sku] = [schema()[0], schema()[1], schema()[2]];
+        let mug = ObjId::new(product, 1);
+        let mut graph = Graph::new();
+        let error = graph
+            .fold_all(&[
+                Record::create(mug),
+                Record::set(
+                    Scope::Instance {
+                        obj: mug,
+                        field: sku,
+                    },
+                    Value::text("MUG-1"),
+                ),
+                Record::erase(mug),
+                Record::create(mug),
+            ])
+            .expect_err("a spent sequence is not handed out again, replayed or not");
+        assert_eq!(error.kind, Kind::IdentityReused);
+        assert_eq!(error.site, "replay");
+        assert!(error.detail.contains("already reached"), "{error}");
+        assert_eq!(graph.count(product), 0, "the revival did not happen");
+        assert_eq!(graph.cells(), 0, "and no erased cell came back with it");
+        assert_eq!(
+            graph.next_sequence(product),
+            2,
+            "the mark is what the refusal was measured against, so it stays where the erase left it"
+        );
+    }
+
+    #[test]
+    fn replay_accepts_a_new_identity_after_an_erase() {
+        // The refusal above must not cost the store its ability to delete and then add. A row is erased, and
+        // the next row is a different instance carrying the *next* sequence: that folds, and it folds into a
+        // state that holds one product and not the two the log mentions.
+        let [product, customer, sku] = [schema()[0], schema()[1], schema()[2]];
+        let mut graph = Graph::new();
+        let mug = ObjId::new(product, 1);
+        let cup = ObjId::new(product, 2);
+        let ann = ObjId::new(customer, 1);
+        graph
+            .fold_all(&[
+                Record::create(mug),
+                Record::create(ann),
+                Record::set(
+                    Scope::Instance {
+                        obj: mug,
+                        field: sku,
+                    },
+                    Value::text("MUG-1"),
+                ),
+                Record::erase(mug),
+                Record::create(cup),
+                Record::set(
+                    Scope::Instance {
+                        obj: cup,
+                        field: sku,
+                    },
+                    Value::text("CUP-1"),
+                ),
+            ])
+            .expect("a create past the mark is a new fact, whoever came before it");
+        assert_eq!(graph.count(product), 1);
+        assert_eq!(
+            graph.members(product),
+            vec![cup],
+            "the surviving product is the new one, not the erased one"
+        );
+        assert_eq!(
+            Host::field(&graph, Focus::Instance(cup), sku),
+            Some(Value::text("CUP-1")),
+            "and its own cells are there"
+        );
+        assert!(!graph.exists(mug), "the erased identity stayed erased");
+        assert_eq!(graph.next_sequence(product), 3);
+    }
+
+    #[test]
+    fn replay_permits_a_forward_jump_and_spends_what_it_skipped() {
+        // A create may name a sequence further ahead than the mark — the log came from a store that had
+        // allocated further, or an identity arrived from a writer this graph had not seen. Accepting it and
+        // raising the mark is what stops the next local create colliding with it, so the jump has to spend
+        // every number it passed over.
+        let [product] = [schema()[0]];
+        let mut graph = Graph::new();
+        graph
+            .fold(&Record::create(ObjId::new(product, 1)))
+            .expect("the first instance");
+        graph
+            .fold(&Record::create(ObjId::new(product, 7)))
+            .expect("and one that jumps ahead of it");
+        assert_eq!(graph.count(product), 2);
+        assert_eq!(
+            graph.next_sequence(product),
+            8,
+            "sequences two through six are spent, although no record named them"
+        );
+        assert_eq!(
+            graph.create(product).seq,
+            8,
+            "so the next local identity is past them"
+        );
+        let error = graph
+            .fold(&Record::create(ObjId::new(product, 4)))
+            .expect_err("and a create landing inside the jumped gap is a reused identity");
+        assert_eq!(error.kind, Kind::IdentityReused);
+    }
+
+    #[test]
+    fn the_mark_survives_an_erase_and_a_replay() {
+        // Requirement 6, on the route the recovery paths actually take. A checkpoint image carries the mark
+        // rather than deriving it from the members, and a replay onto that image must therefore refuse the
+        // erased identity and accept the one after it. Both halves matter: derive the mark from the survivors
+        // and the first create below would be refused while the second silently reissued a spent number.
+        let [product] = [schema()[0]];
+        let mut graph = Graph::new();
+        let first = graph.create(product);
+        let second = graph.create(product);
+        let third = graph.create(product);
+        graph.erase(third);
+        let mut back =
+            Graph::decode(&graph.encode().expect("a state encodes")).expect("and decodes");
+        assert_eq!(back.count(product), 2);
+        assert_eq!(
+            back.members(product),
+            vec![first, second],
+            "the image kept the two survivors and dropped the one it should have"
+        );
+        assert_eq!(
+            back.next_sequence(product),
+            4,
+            "the image remembered the instance it no longer holds"
+        );
+        let error = back
+            .fold(&Record::create(third))
+            .expect_err("so a replay against the image refuses what the log erased");
+        assert_eq!(error.kind, Kind::IdentityReused);
+        assert_eq!(
+            third.seq, 3,
+            "and the identity refused here is the erased one"
+        );
+        back.fold(&Record::create(ObjId::new(product, 4)))
+            .expect("while the next identity is a fact the image supports");
+        assert_eq!(back.count(product), 3);
+        assert_eq!(back.next_sequence(product), 5);
     }
 
     #[test]

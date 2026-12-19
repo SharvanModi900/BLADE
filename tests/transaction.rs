@@ -9,7 +9,7 @@
 //! write set is staged through the [`Host`] boundary the engine uses, and every refusal is met through the
 //! public [`Transaction`] surface rather than a helper that reaches inside.
 //!
-//! Five promises, each with its own test:
+//! Seven promises, each with its own test:
 //!
 //! * **the bracket is the plan's** — `TX.BEGIN`/`TX.COMMIT` reach the read set from a compiled command's plan,
 //!   a query's plan emits neither, and a write set with no bracket is refused before the log is consulted;
@@ -23,7 +23,13 @@
 //!   that lies about its own records and a missing file each leave the log byte-identical, and each reports
 //!   under the band that owns it: the transaction's for a decision, the memory engine's for a file;
 //! * **one request happens once** — a key claimed against `record_purchase` is answered from the log on a retry,
-//!   after a restart and across two handles, and a key handed a second meaning is refused under `UAR055`.
+//!   after a restart and across two handles, and a key handed a second meaning is refused under `UAR055`;
+//! * **one unique value has one holder** — two independently opened handles of one directory that claim the same
+//!   sku are serialised by the writer slot, so sequentially the second is refused by the uniqueness scan alone
+//!   (`UAR056`), concurrently exactly one frame is acknowledged, and erasing the holder releases the value;
+//! * **the definition is held to the write set before the log is** — a staged cell the declaration forbids is
+//!   refused by the commit itself, in the memory band, with the records still staged and the file byte-identical
+//!   (milestone 4's finding E).
 //!
 //! # What this file cannot prove, and says so
 //!
@@ -54,10 +60,10 @@ use uar::definition::ir::OperationIr;
 use uar::dependency::{Basis, Change, Delta, Entry, Held, Kind as DependencyKind, Observer, Part};
 use uar::diagnostic::{Loc, code};
 use uar::execution::{Caller, Focus, Host, Runtime, Trace};
-use uar::identity::{ObjId, SymbolId};
+use uar::identity::{ObjId, SymbolId, fingerprint as symbol};
 use uar::memory::{
-    Error as StoreError, JOURNAL_FILE, Record, Schema, Scope, Store, StoreHeader, Writer, crc32,
-    fingerprint,
+    Error as StoreError, JOURNAL_FILE, Kind as StoreKind, LOCK_FILE, Record, Schema, Scope, Store,
+    StoreHeader, Writer, crc32, fingerprint,
 };
 use uar::transaction::isolation;
 use uar::transaction::observed::Source;
@@ -1078,7 +1084,12 @@ fn losing_costs_a_discard_and_the_retry_is_built_on_what_the_log_now_holds() {
     assert_eq!(second.phase(), Phase::RolledBack);
     assert!(loser.is_clean());
     assert_eq!(loser.version(), 1);
-    assert_eq!(shop.scratch.files(), vec![JOURNAL_FILE.to_string()]);
+    // The journal is the only state, and the claim beside the live handle is the only other entry: a rolled back
+    // transaction writes no byte, and its handle's file holds none either.
+    assert_eq!(
+        shop.scratch.files(),
+        vec![JOURNAL_FILE.to_string(), LOCK_FILE.to_string()]
+    );
 
     let mut again = shop.reopen();
     assert_eq!(
@@ -1204,6 +1215,813 @@ fn a_set_read_as_a_count_is_refused_when_the_set_moves() {
         1
     );
     assert_eq!(store.version(), 1, "and took no version doing it");
+}
+
+// ---------------------------------------------------------------------------
+// one unique value, two handles
+// ---------------------------------------------------------------------------
+
+// Stage 3's promise is decided in the window between a probe and an append, so the scenarios below are all about
+// that span. Two handles of one directory are the interesting caller: each believes what the other has just
+// written is still free, and only the writer slot plus a scan of the whole working graph makes one of them wrong
+// before a byte is on the file rather than after.
+
+/// Stage one product with no sku, so a scenario has two rows that can compete for one unique value.
+fn unskued(shop: &Fixture, store: &mut Store, name: &str) -> ObjId {
+    let made = store.create(shop.unit("product"));
+    store.write(made, shop.field("product.name"), Value::text(name));
+    made
+}
+
+#[test]
+fn two_independently_opened_handles_claiming_one_unique_value_leave_one_holder() {
+    // Sequentially. The first handle's frame lands, and the second handle — opened afterwards, so its version is
+    // current and no stale-handle rule can fire — is refused by the uniqueness scan alone.
+    let (shop, mut store) = Fixture::seeded("unique-sequential");
+    let schema = shop.schema();
+    let sku = shop.field("product.sku");
+    let claimed = Value::text("ONE-OF-A-KIND");
+    let first = unskued(&shop, &mut store, "First");
+    let second = unskued(&shop, &mut store, "Second");
+    store.commit().expect("two rows, neither with a sku");
+    assert_eq!(store.version(), 2);
+    drop(store);
+
+    let mut mine = shop.reopen();
+    let mut window = Transaction::open(&mine);
+    mine.write(first, sku, claimed.clone());
+    window.absorb(&shop.bracket());
+    window
+        .commit(&mut mine, Some(&schema))
+        .expect("nobody holds the value yet");
+    drop(mine);
+
+    let mut theirs = shop.reopen();
+    assert_eq!(
+        theirs.version(),
+        3,
+        "a second handle, opened independently, at the version the log holds"
+    );
+    let mut rival = Transaction::open(&theirs);
+    theirs.write(second, sku, claimed.clone());
+    rival.absorb(&shop.bracket());
+    let quiet = shop.scratch.bytes();
+    let error = refused(
+        rival
+            .commit(&mut theirs, Some(&schema))
+            .expect_err("the value is held by a row this transaction never read"),
+        "a second handle claiming a value the first one made unique",
+    );
+    assert_eq!(error.kind, Kind::UniqueConflict);
+    assert_eq!(error.kind.code(), code::TX_UNIQUE_CONFLICT);
+    assert!(
+        error.kind.is_caller_fault(),
+        "the value is taken, not the directory broken"
+    );
+    assert!(error.detail.contains("ONE-OF-A-KIND"), "{error}");
+    assert!(error.detail.contains("refused whole"), "{error}");
+    assert_eq!(rival.phase(), Phase::Refused);
+    assert_eq!(shop.scratch.bytes(), quiet, "a refusal appends nothing");
+    assert_eq!(theirs.version(), 3, "and takes no version");
+    assert_eq!(
+        theirs.staged().len(),
+        1,
+        "its record stays staged, awaiting a discard or a retry"
+    );
+
+    // The same scan answers a caller that only asks, and names the pair in identity order.
+    let clash = theirs
+        .clash(&schema)
+        .expect("a scan reads a state and its staged write set")
+        .expect("and finds the two rows holding one sku");
+    assert!(clash.path.contains("sku"), "{clash:?}");
+    assert_eq!(clash.value, claimed);
+    assert_eq!(clash.holders, (first, second));
+
+    // Erasing the holder releases the value, which is what a unique property promises that a key does not.
+    let mut release = shop.reopen();
+    let mut freeing = Transaction::open(&release);
+    release.erase(first);
+    freeing.absorb(&shop.bracket());
+    freeing
+        .commit(&mut release, Some(&schema))
+        .expect("one row goes away, and its sku with it");
+    drop(release);
+
+    let mut again = shop.reopen();
+    let mut second_chance = Transaction::open(&again);
+    again.write(second, sku, claimed.clone());
+    second_chance.absorb(&shop.bracket());
+    second_chance
+        .commit(&mut again, Some(&schema))
+        .expect("the value is free once its holder is gone");
+    let state = shop.reopen();
+    assert_eq!(
+        state.field(Focus::Instance(second), sku),
+        Some(claimed),
+        "and it moved to the other row rather than being refused forever"
+    );
+    assert!(
+        state
+            .clash(&schema)
+            .expect("a finished state is scannable")
+            .is_none(),
+        "with nobody left to collide with"
+    );
+}
+
+#[test]
+fn two_handles_racing_for_one_unique_value_are_serialised_by_the_slot() {
+    // Concurrently. Both handles are current when the race starts, so each believes it is next in the log; the
+    // slot decides which one gets to *decide*, and the loser is refused by the log it was kept out of. What is
+    // asserted is not who won — the scheduler chooses that — but that one and only one frame was acknowledged and
+    // the state ends with a single holder of the value.
+    let (shop, mut store) = Fixture::seeded("unique-race");
+    let schema = shop.schema();
+    let sku = shop.field("product.sku");
+    let claimed = Value::text("ONE-OF-A-KIND");
+    let first = unskued(&shop, &mut store, "First");
+    let second = unskued(&shop, &mut store, "Second");
+    store.commit().expect("two rows, neither with a sku");
+    drop(store);
+
+    let mine = shop.reopen();
+    let theirs = shop.reopen();
+    let believed = mine.version();
+    assert_eq!(
+        theirs.version(),
+        believed,
+        "both handles start level with the log"
+    );
+    let bracket = shop.bracket();
+    let racers = [(mine, first), (theirs, second)];
+    let racers: Vec<_> = racers
+        .into_iter()
+        .map(|(mut store, row)| {
+            let schema = shop.schema();
+            let bracket = bracket.clone();
+            let value = claimed.clone();
+            std::thread::spawn(move || {
+                let mut window = Transaction::open(&store);
+                store.write(row, sku, value);
+                window.absorb(&bracket);
+                let said = match window.commit(&mut store, Some(&schema)) {
+                    Ok(receipt) => Ok(receipt.version),
+                    Err(Failure::Refused(error)) => Err(error),
+                    Err(other) => {
+                        panic!("a race is a decision, not a store or dependency failure: {other:?}")
+                    }
+                };
+                (said, store.version())
+            })
+        })
+        .collect();
+
+    let mut outcomes = Vec::new();
+    for racer in racers {
+        let (said, held) = racer.join().expect("a racing handle finished");
+        outcomes.push((said, held));
+    }
+    let winners = outcomes.iter().filter(|(said, _)| said.is_ok()).count();
+    assert_eq!(
+        winners,
+        1,
+        "one frame for one value: {:?}",
+        outcomes
+            .iter()
+            .map(|(said, held)| (said.as_ref().map_err(|error| error.kind.code()), *held))
+            .collect::<Vec<_>>()
+    );
+    for (said, held) in &outcomes {
+        match said {
+            Ok(version) => assert_eq!(*version, believed + 1, "the winner took the next version"),
+            Err(error) => {
+                assert!(
+                    matches!(error.kind, Kind::VersionConflict | Kind::UniqueConflict),
+                    "the loser was refused on {}, which is neither the version nor the promise",
+                    error.kind.code()
+                );
+                assert!(error.kind.is_caller_fault(), "{error}");
+                assert_eq!(*held, believed, "and its own handle never moved");
+            }
+        }
+    }
+
+    let state = shop.reopen();
+    assert_eq!(
+        state.version(),
+        believed + 1,
+        "exactly one frame was appended"
+    );
+    let holders = [first, second]
+        .iter()
+        .filter(|row| state.field(Focus::Instance(**row), sku) == Some(claimed.clone()))
+        .count();
+    assert_eq!(holders, 1, "and exactly one live instance holds the value");
+    assert!(
+        state
+            .clash(&schema)
+            .expect("the state a race left is scannable")
+            .is_none(),
+        "with no duplicate for the next opening to find"
+    );
+
+    // The remedy the refusal points at is a re-read and a second attempt. Once the handle is current again the
+    // version cannot refuse it, so this is the uniqueness scan standing on its own.
+    let loser_held = if outcomes[0].0.is_ok() { second } else { first };
+    let mut retry = shop.reopen();
+    let mut second_attempt = Transaction::open(&retry);
+    retry.write(loser_held, sku, claimed.clone());
+    second_attempt.absorb(&shop.bracket());
+    let error = refused(
+        second_attempt
+            .commit(&mut retry, Some(&schema))
+            .expect_err("the winner kept the value"),
+        "a retry of a lost uniqueness race",
+    );
+    assert_eq!(error.kind, Kind::UniqueConflict);
+    assert!(error.detail.contains("refused whole"), "{error}");
+    assert_eq!(
+        shop.reopen().version(),
+        believed + 1,
+        "and the retry cost the log nothing"
+    );
+}
+
+#[test]
+fn a_duplicate_the_definition_declares_against_is_refused_wherever_it_came_from() {
+    // D2 asks for every declared-unique property across the complete working graph, and not only the rows a
+    // transaction touched. A directory that already holds a duplicate — one that predates the promise, or one a
+    // caller staged through the memory layer's own commit, which journals rows and decides nothing about them —
+    // therefore refuses a *writing* transaction it did not cause, and still answers a read-only one.
+    let (shop, mut store) = Fixture::seeded("unique-legacy");
+    let schema = shop.schema();
+    let sku = shop.field("product.sku");
+    let twin = store.create(shop.unit("product"));
+    // The mug's own sku, copied onto a second row: a state that already breaks the declaration before this
+    // transaction reads a byte of it.
+    store.write(twin, sku, Value::text("MUG-1"));
+    store
+        .commit()
+        .expect("a second row holding the mug's sku reaches the log");
+    let mug = shop.rows.mug;
+    assert_eq!(store.version(), 2);
+    let before = shop.scratch.bytes();
+
+    let mut window = Transaction::open(&store);
+    shop.restock(&mut store, &mut window, mug, 12);
+    let error = refused(
+        window
+            .commit(&mut store, Some(&schema))
+            .expect_err("the graph the promise is checked against holds two holders"),
+        "a transaction that duplicates nothing of its own",
+    );
+    assert_eq!(error.kind, Kind::UniqueConflict);
+    assert_eq!(error.kind.code(), code::TX_UNIQUE_CONFLICT);
+    assert!(error.detail.contains("MUG-1"), "{error}");
+    assert!(
+        error.detail.contains(&mug.to_string()) && error.detail.contains(&twin.to_string()),
+        "the refusal names both holders, whichever one this transaction came to change: {error}"
+    );
+    assert_eq!(shop.scratch.bytes(), before, "and it costs the log nothing");
+    assert_eq!(store.version(), 2, "nor a version");
+    assert_eq!(
+        window
+            .rollback(&mut store)
+            .expect("the record that was never refused for its own sake is still discardable"),
+        1
+    );
+
+    // A read-only activation is untouched by the promise: it writes no set, so there is no set to refuse.
+    let mut looking = Transaction::open(&store);
+    looking.absorb(&[shop.saw(&store, "product.sku", twin)]);
+    let receipt = looking
+        .commit(&mut store, Some(&schema))
+        .expect("a query needs no uniqueness decision");
+    assert_eq!(receipt.version, 2);
+    assert!(!receipt.wrote());
+
+    // And the remedy is the one the diagnostic points at: leave one holder, after which writes decide normally.
+    let mut repair = shop.reopen();
+    let mut mending = Transaction::open(&repair);
+    repair.erase(twin);
+    mending.absorb(&shop.bracket());
+    mending
+        .commit(&mut repair, Some(&schema))
+        .expect("with one holder left, the state obeys the declaration");
+    drop(repair);
+    let mut writing = shop.reopen();
+    let mut after = Transaction::open(&writing);
+    shop.restock(&mut writing, &mut after, mug, 12);
+    after
+        .commit(&mut writing, Some(&schema))
+        .expect("and an ordinary write is accepted again");
+    let state = shop.reopen();
+    assert_eq!(state.version(), 4);
+    assert!(
+        state
+            .clash(&schema)
+            .expect("the repaired state is scannable")
+            .is_none()
+    );
+    assert_eq!(
+        state.field(Focus::Instance(mug), sku),
+        Some(Value::text("MUG-1")),
+        "the survivor kept its own value rather than the duplicate's"
+    );
+}
+
+#[test]
+fn the_witness_a_refusal_needs_is_read_inside_the_held_slot_and_never_behind_it() {
+    // A commit holds the directory's slot for its whole decision, and the one store it opens inside that hold is
+    // the witness — the newer state a conflict has to name. `Mutex` is not reentrant, so a witness that asked for
+    // the slot would queue behind the decision carrying it: this would hang rather than fail, which is why it runs
+    // against a deadline. The movements it reports are the proof the read actually happened, since a state nobody
+    // read cannot say what moved in it.
+    let (shop, store) = Fixture::seeded("witness-read");
+    let schema = shop.schema();
+    let mug = shop.rows.mug;
+    let cup = shop.rows.cup;
+    let mut window = Transaction::open(&store);
+    window.absorb(&[shop.saw(&store, "product.stock", mug)]);
+
+    let mut rival = shop.reopen();
+    let mut theirs = Transaction::open(&rival);
+    shop.restock(&mut rival, &mut theirs, mug, 30);
+    theirs
+        .commit(&mut rival, Some(&schema))
+        .expect("the rival takes version 2");
+    drop(rival);
+
+    let mut store = store;
+    shop.restock(&mut store, &mut window, cup, 5);
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let decider = std::thread::spawn(move || {
+        let outcome = window.commit(&mut store, Some(&schema));
+        sender
+            .send((
+                outcome,
+                window.conflicts(),
+                window
+                    .movements()
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<String>>(),
+                store.version(),
+            ))
+            .expect("the deciding thread is still here")
+    });
+
+    let (outcome, conflicts, movements, held) = receiver
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .expect("the witness read answered instead of queueing behind the slot it was taken under");
+    decider.join().expect("the deciding thread finished");
+    let error = match outcome {
+        Ok(receipt) => panic!(
+            "a commit standing on a superseded version was accepted at {}",
+            receipt.version
+        ),
+        Err(Failure::Refused(error)) => error,
+        Err(other) => panic!("the witness was asked of a store that failed: {other:?}"),
+    };
+
+    assert_eq!(error.kind, Kind::VersionConflict);
+    assert_eq!(conflicts, 1, "{movements:?}");
+    assert_eq!(movements.len(), 1, "{movements:?}");
+    assert!(
+        movements[0].contains("10") && movements[0].contains("30"),
+        "the sentence names values out of the state the witness read: {}",
+        movements[0]
+    );
+    assert_eq!(held, 1, "the refusal took no version for itself");
+}
+
+#[test]
+fn an_append_that_waits_for_the_slot_waits_for_the_whole_decision() {
+    // Probe, verdict, the uniqueness scan and the append — including its `sync_all` — happen under one admission,
+    // so no other handle in this process can put a frame between the probe and the write. The proof is what a
+    // rival can be made to see: an append performed while it waits is there when its own probe finally runs.
+    let (shop, store) = Fixture::seeded("held-decision");
+    let schema = shop.schema();
+    let mug = shop.rows.mug;
+    let cup = shop.rows.cup;
+    let stock = shop.field("product.stock");
+
+    let mut mine = shop.reopen();
+    let mut window = Transaction::open(&mine);
+    window.absorb(&[shop.saw(&mine, "product.stock", mug)]);
+    mine.write(mug, stock, Value::Int(11));
+    window.absorb(&shop.bracket());
+
+    let mut theirs = shop.reopen();
+    theirs.write(cup, stock, Value::Int(7));
+    let quiet = shop.scratch.bytes();
+
+    let queue = theirs.slot();
+    let held = queue.hold();
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let window_schema = shop.schema();
+    let waiting = std::thread::spawn(move || {
+        let outcome = window.commit(&mut mine, Some(&window_schema));
+        sender
+            .send((outcome, mine.version(), mine.staged().len()))
+            .expect("the waiting transaction is still here")
+    });
+
+    assert!(
+        receiver
+            .recv_timeout(std::time::Duration::from_millis(300))
+            .is_err(),
+        "the rival decision is waiting on the slot rather than running beside it"
+    );
+    assert_eq!(shop.scratch.bytes(), quiet, "and waiting appended nothing");
+
+    // The rest of a decision, walked in the order `Transaction::commit` walks it, under the same admission.
+    assert!(
+        theirs
+            .clash(&schema)
+            .expect("a scan reads a state and its staged row")
+            .is_none(),
+        "the row about to be journaled duplicates nothing"
+    );
+    let appended = theirs
+        .commit_held(&held, theirs.version())
+        .expect("and it is appended without leaving the slot");
+    assert_eq!(appended.version, 2);
+    let after_rival = shop.scratch.bytes();
+    assert!(after_rival.len() > quiet.len(), "the frame is on the file");
+
+    drop(held);
+    let (outcome, version, staged) = receiver
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .expect("released, the waiting decision runs and reports");
+    waiting.join().expect("the waiting thread finished");
+    let error = match outcome {
+        Ok(receipt) => panic!(
+            "a commit that read version 1 was accepted at {}",
+            receipt.version
+        ),
+        Err(Failure::Refused(error)) => error,
+        Err(other) => panic!("the rival's frame should have been seen, not failed: {other:?}"),
+    };
+    assert_eq!(error.kind, Kind::VersionConflict, "{error}");
+    assert!(
+        error.detail.contains("holds 2"),
+        "the probe saw the append that the slot kept out of its way: {error}"
+    );
+    assert_eq!(version, 1, "the loser's handle never moved");
+    assert_eq!(staged, 1, "and its record is still there to discard");
+
+    let state = shop.reopen();
+    assert_eq!(state.version(), 2, "one frame for two intentions");
+    assert_eq!(
+        state.field(Focus::Instance(cup), stock),
+        Some(Value::Int(7)),
+        "the winner's work survives"
+    );
+    assert_eq!(
+        state.field(Focus::Instance(mug), stock),
+        Some(Value::Int(10)),
+        "and the loser's never reached the state"
+    );
+    assert_eq!(
+        shop.scratch.bytes(),
+        after_rival,
+        "as well as no byte of its own"
+    );
+    drop(store);
+}
+
+// ---------------------------------------------------------------------------
+// the definition, asked before the append
+// ---------------------------------------------------------------------------
+
+// Finding E of the milestone 4 audit was a violation that reached the file: a cell holding a renamed property, a
+// derived one, or a value that stopped fitting encoded, folded and journalled, and only the next opening
+// contradicted it. What the scenarios below weigh is not that a refusal happens — `Schema::check` already made
+// that true eventually — but that it happens while the write set is still the caller's to amend, and that the
+// log never learns the commit was attempted.
+
+/// The symbol a renamed-away property leaves behind: the identity a declaration would have handed `product.colour`,
+/// which `examples/shop.uar` does not declare. That is exactly the state of affairs after an author renames a
+/// property and the old name survives in a body, a stale write set or an un-migrated row.
+fn colour() -> SymbolId {
+    symbol("product.colour")
+}
+
+#[test]
+fn a_staged_property_the_definition_dropped_is_refused_before_the_frame_exists() {
+    let (shop, mut store) = Fixture::seeded("undeclared-write");
+    let schema = shop.schema();
+    let quiet = shop.scratch.bytes();
+    let authority = store.digest().expect("a committed state digests");
+    let commits = store.commits();
+    let mut window = Transaction::open(&store);
+    store.write(shop.rows.mug, colour(), Value::text("blue"));
+    window.absorb(&shop.bracket());
+
+    let error = store_refused(
+        window
+            .commit(&mut store, Some(&schema))
+            .expect_err("the definition no longer declares `colour`"),
+        "a commit staging a property the definition does not have",
+    );
+    assert_eq!(error.kind, StoreKind::FieldUndeclared);
+    assert_eq!(error.kind.code(), code::MEM_FIELD_UNDECLARED);
+    assert_eq!(
+        error.site, "schema",
+        "the definition reported this, not the file and not the log's ordering"
+    );
+    assert!(error.detail.contains("does not declare"), "{error}");
+    assert!(
+        error.kind.is_caller_fault(),
+        "a violation of the declaration is amendable, unlike a broken file"
+    );
+
+    // No frame. The byte comparison is the whole claim: everything the refusal did was in memory.
+    assert_eq!(
+        shop.scratch.bytes(),
+        quiet,
+        "the log holds no frame for a refusal"
+    );
+    assert_eq!(store.journal_bytes(), quiet.len() as u64);
+    assert_eq!(store.version(), 1, "and no version was taken");
+    assert_eq!(store.commits(), commits);
+    assert_eq!(
+        store
+            .digest()
+            .expect("the state is unchanged, so it digests"),
+        authority,
+        "the durable half is exactly what it was"
+    );
+    assert_eq!(
+        window.phase(),
+        Phase::Concluded,
+        "the store refused, so nothing was decided"
+    );
+    assert_eq!(
+        store.staged().len(),
+        1,
+        "the record is still the caller's to discard"
+    );
+
+    // Asking again cannot sneak the frame in: the write set is what is refused, not a race that was lost.
+    let again = store_refused(
+        window
+            .commit(&mut store, Some(&schema))
+            .expect_err("a refused write set stays refused"),
+        "re-committing the same staged violation",
+    );
+    assert_eq!(again.kind, StoreKind::FieldUndeclared);
+    assert_eq!(shop.scratch.bytes(), quiet);
+
+    // And the same records, amended, commit: the refusal pointed at the cell and not at the directory.
+    assert_eq!(
+        window
+            .rollback(&mut store)
+            .expect("nothing of the refusal reached the log"),
+        1
+    );
+    assert!(store.is_clean());
+    let mut fixed = Transaction::open(&store);
+    store.write(
+        shop.rows.mug,
+        shop.field("product.name"),
+        Value::text("Mug, blue"),
+    );
+    fixed.absorb(&shop.bracket());
+    let receipt = fixed
+        .commit(&mut store, Some(&schema))
+        .expect("a declared cell commits");
+    assert_eq!(pair(&receipt), (1, 2));
+    assert_eq!(
+        shop.scratch.bytes().len(),
+        quiet.len() + receipt.frame_bytes,
+        "the log gained exactly the frame that was acknowledged"
+    );
+}
+
+#[test]
+fn every_staged_violation_reports_the_kind_the_next_opening_would_have_used() {
+    // Four accidents, one boundary. Each starts from a fresh handle on the same committed shop, so nothing one
+    // write set left behind can be what refuses the next — and the log is compared against the same bytes after
+    // every one of them.
+    let (shop, store) = Fixture::seeded("violations");
+    let schema = shop.schema();
+    let quiet = shop.scratch.bytes();
+    let mug = shop.rows.mug;
+    let ann = shop.rows.ann;
+    let sku = shop.field("product.sku");
+
+    // (a) a derived property given storage: the value is well-typed, and the storing is the contradiction.
+    let mut derived = shop.reopen();
+    let mut window = Transaction::open(&derived);
+    derived.write(mug, shop.field("product.available"), Value::Int(7));
+    window.absorb(&shop.bracket());
+    let error = store_refused(
+        window
+            .commit(&mut derived, Some(&schema))
+            .expect_err("`available` is derived"),
+        "a staged value for a derived property",
+    );
+    assert_eq!(error.kind, StoreKind::DerivedStored);
+    assert_eq!(error.kind.code(), code::MEM_DERIVED_STORED);
+    assert_eq!(error.site, "schema");
+    assert!(error.detail.contains("no storage"), "{error}");
+    assert_eq!(shop.scratch.bytes(), quiet);
+    assert_eq!(derived.version(), 1);
+    drop(derived);
+
+    // (b) a value that no longer fits its declaration.
+    let mut mistyped = shop.reopen();
+    let mut window = Transaction::open(&mistyped);
+    mistyped.write(mug, shop.field("product.stock"), Value::text("plenty"));
+    window.absorb(&shop.bracket());
+    let error = store_refused(
+        window
+            .commit(&mut mistyped, Some(&schema))
+            .expect_err("stock is an int"),
+        "a staged value of the wrong type",
+    );
+    assert_eq!(error.kind, StoreKind::TypeRefused);
+    assert_eq!(error.kind.code(), code::MEM_TYPE_REFUSED);
+    assert_eq!(error.site, "schema");
+    assert!(error.detail.contains("stock"), "{error}");
+    assert_eq!(shop.scratch.bytes(), quiet);
+    drop(mistyped);
+
+    // (c) a declared property written on the wrong concept. The identity is known to the definition and the
+    // value fits it; only the carrier is wrong, which is the fourth accident rather than the first.
+    let mut misplaced = shop.reopen();
+    let mut window = Transaction::open(&misplaced);
+    misplaced.write(ann, sku, Value::text("ANN-1"));
+    window.absorb(&shop.bracket());
+    let error = store_refused(
+        window
+            .commit(&mut misplaced, Some(&schema))
+            .expect_err("a customer holds no product's sku"),
+        "a staged property on an instance that does not declare it",
+    );
+    assert_eq!(error.kind, StoreKind::FieldUndeclared);
+    assert_eq!(error.kind.code(), code::MEM_FIELD_UNDECLARED);
+    assert!(error.detail.contains("declared on"), "{error}");
+    assert_eq!(shop.scratch.bytes(), quiet);
+    drop(misplaced);
+
+    // (d) an attribute the relation does not declare. The edge is created first, so the cell is genuinely
+    // addressable and the only thing wrong with it is where its declaration lives — which is the fourth accident,
+    // and the one that needs the scope and not just the field identity.
+    let bought = symbol("shop.rel.bought");
+    let mut attribute = shop.reopen();
+    let mut window = Transaction::open(&attribute);
+    attribute.connect(bought, ann, mug);
+    attribute.write_edge(
+        bought,
+        ann,
+        mug,
+        shop.field("product.name"),
+        Value::text("Ghost"),
+    );
+    window.absorb(&shop.bracket());
+    let error = store_refused(
+        window
+            .commit(&mut attribute, Some(&schema))
+            .expect_err("`name` is a product property, not an edge attribute"),
+        "a staged edge attribute the relation does not declare",
+    );
+    assert_eq!(error.kind, StoreKind::FieldUndeclared);
+    assert_eq!(error.site, "schema");
+    assert!(error.detail.contains("declared on"), "{error}");
+    assert!(error.detail.contains("relation"), "{error}");
+    assert_eq!(
+        shop.scratch.bytes(),
+        quiet,
+        "and no frame for the fourth accident either"
+    );
+    assert_eq!(
+        store.version(),
+        1,
+        "the handle the seed committed with never moved"
+    );
+}
+
+#[test]
+fn the_declaration_is_held_to_the_write_set_before_the_graph_is_scanned_for_holders() {
+    // Both questions are asked inside one held admission, so their order is observable rather than assumed. This
+    // write set breaks a unique declaration *and* carries an undeclared cell: the refusal that comes back is the
+    // cheaper and more actionable one — the cell no declaration covers — which is what shows the write set is
+    // judged before the whole working graph is scanned. Either way nothing reaches the file.
+    let (shop, mut store) = Fixture::seeded("declaration-then-clash");
+    let schema = shop.schema();
+    let quiet = shop.scratch.bytes();
+    let sku = shop.field("product.sku");
+    let mut window = Transaction::open(&store);
+    let made = store.create(shop.unit("product"));
+    // The seeded mug already holds `MUG-1`, so this is a clash as much as a violation.
+    store.write(made, sku, Value::text("MUG-1"));
+    store.write(made, colour(), Value::text("blue"));
+    window.absorb(&shop.bracket());
+    let error = store_refused(
+        window
+            .commit(&mut store, Some(&schema))
+            .expect_err("one of these three records is forbidden"),
+        "a write set breaking a declaration and a promise at once",
+    );
+    assert_eq!(error.kind, StoreKind::FieldUndeclared, "{error}");
+    assert_eq!(error.site, "schema");
+    assert!(
+        error.detail.contains("does not declare"),
+        "the cell, not the taken value: {error}"
+    );
+    assert_eq!(shop.scratch.bytes(), quiet);
+    assert_eq!(
+        store.staged().len(),
+        3,
+        "the whole write set is still the caller's"
+    );
+}
+
+#[test]
+fn a_store_that_refused_a_write_set_still_serves_the_transactions_after_it() {
+    // The remedy a refusal points at is a discard and another attempt, so the handle has to survive being told
+    // no — including the one case this check must never catch: a removal, which holds no value to contradict a
+    // declaration with, and which is half of every declared rename.
+    let (shop, mut store) = Fixture::seeded("after-refusal");
+    let schema = shop.schema();
+    let quiet = shop.scratch.bytes();
+    let authority = store.digest().expect("a committed state digests");
+    let mug = shop.rows.mug;
+    let stock = shop.field("product.stock");
+
+    let mut refused_window = Transaction::open(&store);
+    store.write(mug, colour(), Value::text("blue"));
+    store.write(mug, stock, Value::Int(99));
+    refused_window.absorb(&shop.bracket());
+    let error = store_refused(
+        refused_window
+            .commit(&mut store, Some(&schema))
+            .expect_err("one of these two cells is undeclared"),
+        "a write set mixing a legal cell with a forbidden one",
+    );
+    assert_eq!(error.kind, StoreKind::FieldUndeclared);
+    assert_eq!(shop.scratch.bytes(), quiet);
+    assert_eq!(
+        store.staged().len(),
+        2,
+        "neither record was taken on its own"
+    );
+    assert_eq!(
+        store.digest().expect("the refused handle digests"),
+        authority,
+        "the authoritative half is exactly what it was, which is what a refusal means"
+    );
+    assert_eq!(
+        store.field(Focus::Instance(mug), stock),
+        Some(Value::Int(99)),
+        "the working half still holds the refused write in memory, awaiting the discard: nothing of it is \
+         durable, and nothing of it was silently undone either"
+    );
+    assert_eq!(
+        refused_window
+            .rollback(&mut store)
+            .expect("the whole write set is discardable"),
+        2,
+        "both records, so a partial acceptance would have shown here"
+    );
+    assert_eq!(
+        store.field(Focus::Instance(mug), stock),
+        Some(Value::Int(10)),
+        "and the discard returned the handle to the committed answer"
+    );
+
+    let mut next = Transaction::open(&store);
+    shop.restock(&mut store, &mut next, mug, 11);
+    next.commit(&mut store, Some(&schema))
+        .expect("the same handle commits the next transaction");
+    // A removal of a declared cell passes the same check that refused the write set above, which is what keeps a
+    // rename's `Unset` records committable.
+    let mut clearing = Transaction::open(&store);
+    store.write(mug, stock, Value::Missing);
+    clearing.absorb(&shop.bracket());
+    let receipt = clearing
+        .commit(&mut store, Some(&schema))
+        .expect("clearing a cell cannot contradict a declaration");
+    assert_eq!(pair(&receipt), (2, 3));
+
+    let state = shop.reopen();
+    assert_eq!(
+        state.field(Focus::Instance(mug), stock),
+        Some(Value::Missing),
+        "the cell is absent, as the record said"
+    );
+    state
+        .check_against(&schema)
+        .expect("and the log holds no violation for the next opening to find");
+    assert_eq!(
+        state.commits(),
+        3,
+        "one seed, two transactions, no frame for the refusal"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -2065,6 +2883,492 @@ fn two_handles_for_one_request_leave_one_writer_and_one_answer() {
     assert_eq!(shop.reopen().keys().len(), 1, "the winner's key, once");
 }
 
+/// What one racing handle reports about its attempt: whether the claim came back fresh, what the commit decided
+/// (the version it produced and the receipt it answered with, or the refusal it met), and the version its own
+/// handle settled on afterwards. Factored out because the same shape is read by every two-handle scenario.
+type Race = (bool, Result<(u64, Vec<(SymbolId, Value)>), Error>, u64);
+
+/// The one racer a same-key race hands a single handle: claim the key, wait for the other handle to have claimed
+/// too, then run the sale and commit. No unwrap sits before the barrier — a panic there would strand the other
+/// racer on `wait`, so the claim is carried across and judged by the caller of [`race_one_key`].
+fn race_racer(shop: &Fixture, gate: &std::sync::Barrier, store: &mut Store) -> Race {
+    let schema = shop.schema();
+    let named = shop.naming();
+    let sale = Sale::new(shop, 2);
+    let mut window = Transaction::open(&*store);
+    let claim = window.claim(store, b"R-7", sale.operation, &sale.identified, &named);
+    gate.wait();
+    let fresh = matches!(&claim, Ok(Claim::Fresh));
+    claim.expect("neither handle had written, so each reads its own keyless ledger");
+    let sold = sell(shop, store, &mut window, &sale);
+    let said = match window.commit(store, Some(&schema)) {
+        Ok(receipt) => Ok((receipt.version, sold)),
+        Err(Failure::Refused(error)) => Err(error),
+        Err(other) => panic!("a race is a decision, not a store or dependency failure: {other:?}"),
+    };
+    (fresh, said, store.version())
+}
+
+/// The one racer a distinct-key race hands a single handle: claim `key`, wait for the other handle to have
+/// claimed too, then run the sale under `reference` and commit. It mirrors [`race_racer`] with a caller-chosen
+/// key, so two handles contend for *different* keys — the case a keyed ledger must keep apart.
+fn distinct_key_racer(
+    shop: &Fixture,
+    gate: &std::sync::Barrier,
+    store: &mut Store,
+    key: &[u8],
+    reference: &str,
+) -> Race {
+    let schema = shop.schema();
+    let named = shop.naming();
+    let sale = Sale::under(shop, reference, 2);
+    let mut window = Transaction::open(&*store);
+    let claim = window.claim(store, key, sale.operation, &sale.identified, &named);
+    gate.wait();
+    let fresh = matches!(&claim, Ok(Claim::Fresh));
+    claim.expect("a distinct key is not answered from another key's ledger");
+    let sold = sell(shop, store, &mut window, &sale);
+    let said = match window.commit(store, Some(&schema)) {
+        Ok(receipt) => Ok((receipt.version, sold)),
+        Err(Failure::Refused(error)) => Err(error),
+        Err(other) => panic!("a race is a decision, not a store failure: {other:?}"),
+    };
+    (fresh, said, store.version())
+}
+
+/// Race two independently opened handles for one idempotency key.
+///
+/// `Transaction::claim` is answered before the writer slot is taken and from this handle's own ledger, so two
+/// handles that have not written yet are really both handed [`Claim::Fresh`] for one key — which is exactly why
+/// the guarantee cannot end at a claim. A [`Barrier`] between the two claims forces that moment deterministically
+/// (neither can commit before both have claimed), and the commit, deciding inside the held slot, then lets one
+/// claim reach the log and refuses the other for the version it was kept out of. The returned tuple per racer is
+/// `(claimed_fresh, outcome, handle_version_after)`; which racer wins is the scheduler's, so callers assert on
+/// the *shape* of the pair, not on which index came out on top. Both handles are opened on this thread before the
+/// race starts, so what is contended is the claim and the commit, never the door.
+fn race_one_key(shop: &Fixture) -> (u64, Vec<Race>) {
+    let believed = shop.reopen().version();
+    let gate = std::sync::Barrier::new(2);
+    let mut mine = shop.reopen();
+    let mut theirs = shop.reopen();
+    std::thread::scope(|s| {
+        let first = s.spawn(|| race_racer(shop, &gate, &mut mine));
+        let second = s.spawn(|| race_racer(shop, &gate, &mut theirs));
+        let outcomes = vec![
+            first.join().expect("a racing handle finished"),
+            second.join().expect("a racing handle finished"),
+        ];
+        (believed, outcomes)
+    })
+}
+
+#[test]
+fn two_handles_racing_for_one_key_commit_the_key_only_once() {
+    // Finding F, scenario A. The gap this closes is that every earlier two-handle key case was *sequential* — one
+    // handle finished before the other began — which cannot tell a genuine idempotency guard apart from a version
+    // check that happened to run later. Here the two claims are forced to overlap, so both are demonstrably fresh
+    // and only the commit decides. The race is repeated because which handle wins is the scheduler's choice; a
+    // single win says nothing about the loser's half of the guarantee, and thirty-two identical shapes is the
+    // evidence that the serialisation is structural rather than lucky.
+    for _ in 0..32 {
+        let (shop, seed) = Fixture::seeded("key-race");
+        drop(seed);
+        let (believed, outcomes) = race_one_key(&shop);
+
+        for (fresh, _, _) in &outcomes {
+            assert!(
+                *fresh,
+                "a claim made before either handle wrote must be fresh, or the guarantee would rest on the claim \
+                 rather than on the commit: {outcomes:?}"
+            );
+        }
+        let winners = outcomes.iter().filter(|(_, said, _)| said.is_ok()).count();
+        assert_eq!(
+            winners, 1,
+            "two fresh claims, one committed frame: {outcomes:?}"
+        );
+        for (_, said, held) in &outcomes {
+            match said {
+                Ok((version, _)) => {
+                    assert_eq!(*version, believed + 1, "the winner took the next version")
+                }
+                Err(error) => {
+                    assert_eq!(
+                        error.kind,
+                        Kind::VersionConflict,
+                        "the loser is refused for the version it believed, never by an idempotency rule: {}",
+                        error.kind.code()
+                    );
+                    assert!(error.kind.is_caller_fault(), "{error}");
+                    assert_eq!(*held, believed, "and its own handle never moved");
+                }
+            }
+        }
+
+        let state = shop.reopen();
+        assert_eq!(
+            state.version(),
+            believed + 1,
+            "exactly one frame was appended"
+        );
+        assert_eq!(state.keys().len(), 1, "and one key, once");
+        assert_eq!(
+            state.members(shop.unit("purchase")).len(),
+            1,
+            "with a single purchase beneath it"
+        );
+    }
+}
+
+#[test]
+fn the_later_commit_of_two_claims_is_refused_and_only_then_answered() {
+    // Finding F, scenario B. A claim being *staged* is not a claim being *proven*: both handles claim one key
+    // while the log is empty, the slot makes one durable, and the other's commit is refused for the version it
+    // believed. Only after that refusal — now that a frame really is on the file — does a fresh claim of the same
+    // key read the winner's answer back out. Asserting the refusal *before* the replay and the replay *after* it
+    // is what separates this from a test that only proves a later claim sees an earlier commit.
+    let (shop, seed) = Fixture::seeded("dup-ordered");
+    drop(seed);
+    let believed = shop.reopen().version();
+    // Two barriers replace a channel so no endpoint has to be `Sync`: `claimed` forces both handles to claim before
+    // either commits (so both really are handed a fresh claim), and `committed` is crossed by the winner only after
+    // its frame is durable, so the loser attempts its commit against a log that has genuinely moved.
+    let claimed = std::sync::Barrier::new(2);
+    let committed = std::sync::Barrier::new(2);
+    let mut mine = shop.reopen();
+    let mut theirs = shop.reopen();
+
+    let ((winner_version, winner_sold), (error, loser_held, replayed)) = std::thread::scope(|s| {
+        let winner = s.spawn(|| {
+            let store = &mut mine;
+            let schema = shop.schema();
+            let named = shop.naming();
+            let sale = Sale::new(&shop, 2);
+            let mut window = Transaction::open(&*store);
+            let claim = window.claim(store, b"R-7", sale.operation, &sale.identified, &named);
+            claimed.wait();
+            claim.expect("fresh, because neither handle had written");
+            let sold = sell(&shop, store, &mut window, &sale);
+            let receipt = window
+                .commit(store, Some(&schema))
+                .expect("one of them is the transaction");
+            committed.wait();
+            (receipt.version, sold)
+        });
+        let loser = s.spawn(|| {
+            let store = &mut theirs;
+            let schema = shop.schema();
+            let named = shop.naming();
+            let sale = Sale::new(&shop, 2);
+            let mut window = Transaction::open(&*store);
+            let claim = window.claim(store, b"R-7", sale.operation, &sale.identified, &named);
+            claimed.wait();
+            claim.expect("fresh, because it was staged before any frame existed");
+            sell(&shop, store, &mut window, &sale);
+            committed.wait();
+            let error = match window.commit(store, Some(&schema)) {
+                Err(Failure::Refused(error)) => error,
+                Ok(receipt) => panic!(
+                    "a second frame for one key slipped through at version {}",
+                    receipt.version
+                ),
+                Err(other) => panic!("a refusal was asked for, got {other:?}"),
+            };
+            // Now that a frame is genuinely on the file, a fresh claim of the same key is answered from it.
+            let mut again = Transaction::open(&*store);
+            let Claim::Replayed(answer) = again
+                .claim(store, b"R-7", sale.operation, &sale.identified, &named)
+                .expect("the committed key answers a re-claim")
+            else {
+                panic!("a key that reached the log must answer its next claim, not stage a second write set");
+            };
+            (error, store.version(), answer.outputs)
+        });
+        (
+            winner.join().expect("the winning handle finished"),
+            loser.join().expect("the losing handle finished"),
+        )
+    });
+
+    assert_eq!(
+        winner_version,
+        believed + 1,
+        "the winner took the next version"
+    );
+    assert_eq!(
+        error.kind,
+        Kind::VersionConflict,
+        "the loser was refused for ordering, not by an idempotency rule: {}",
+        error.kind.code()
+    );
+    assert_eq!(loser_held, believed, "its own handle never moved");
+    assert_eq!(
+        replayed, winner_sold,
+        "the re-claim is answered from the bytes the winner wrote, read back from the file"
+    );
+
+    let state = shop.reopen();
+    assert_eq!(
+        state.version(),
+        believed + 1,
+        "the refused commit appended nothing"
+    );
+    assert_eq!(state.keys().len(), 1, "one key survives the race");
+    assert_eq!(state.members(shop.unit("purchase")).len(), 1);
+}
+
+#[test]
+fn an_abandoned_claim_leaves_the_key_free_for_the_other_handle() {
+    // Finding F, scenario C. A claim only becomes a proof inside a commit, so an abandoned one must not linger as
+    // a permanent answer to anyone else. Two handles claim one key concurrently; one abandons its claim, the
+    // other commits. Because the abandoning handle never reached the file, the committing handle is answered as
+    // the first and only writer, and the log ends holding exactly one key.
+    let (shop, seed) = Fixture::seeded("abandoned-claim");
+    drop(seed);
+    let believed = shop.reopen().version();
+    let gate = std::sync::Barrier::new(2);
+
+    let mut mine = shop.reopen();
+    let mut theirs = shop.reopen();
+    let (discarded, (_winner_version, winner_sold)) = std::thread::scope(|s| {
+        let abandoning = s.spawn(|| {
+            let store = &mut mine;
+            let named = shop.naming();
+            let sale = Sale::new(&shop, 2);
+            let mut window = Transaction::open(&*store);
+            let claim = window.claim(store, b"R-7", sale.operation, &sale.identified, &named);
+            gate.wait();
+            assert!(
+                matches!(&claim, Ok(Claim::Fresh)),
+                "the claim is fresh because nothing has committed it yet"
+            );
+            claim.expect("fresh");
+            let discarded = window
+                .rollback(store)
+                .expect("an uncommitted claim rolls back");
+            assert_eq!(store.version(), believed, "and a rollback takes no version");
+            discarded
+        });
+        let committing = s.spawn(|| {
+            let store = &mut theirs;
+            let schema = shop.schema();
+            let named = shop.naming();
+            let sale = Sale::new(&shop, 2);
+            let mut window = Transaction::open(&*store);
+            let claim = window.claim(store, b"R-7", sale.operation, &sale.identified, &named);
+            gate.wait();
+            assert!(
+                matches!(&claim, Ok(Claim::Fresh)),
+                "the other handle's abandoned claim is invisible: it was never committed"
+            );
+            claim.expect("fresh");
+            let sold = sell(&shop, store, &mut window, &sale);
+            let version = window
+                .commit(store, Some(&schema))
+                .expect("with nobody else writing, this commit stands")
+                .version;
+            (version, sold)
+        });
+        (
+            abandoning.join().expect("the abandoning handle finished"),
+            committing.join().expect("the committing handle finished"),
+        )
+    });
+
+    assert_eq!(
+        discarded, 0,
+        "an abandoned claim staged no key of its own to discard"
+    );
+    let mut state = shop.reopen();
+    assert_eq!(
+        state.version(),
+        believed + 1,
+        "only the committing handle wrote a frame"
+    );
+    assert_eq!(
+        state.keys().len(),
+        1,
+        "and the abandoned claim left no proof behind"
+    );
+    let named = shop.naming();
+    let sale = Sale::new(&shop, 2);
+    let mut checking = Transaction::open(&state);
+    let Claim::Replayed(answer) = checking
+        .claim(&mut state, b"R-7", sale.operation, &sale.identified, &named)
+        .expect("the committed claim is now proven")
+    else {
+        panic!("the handle that committed must have made the key provable");
+    };
+    assert_eq!(
+        answer.outputs, winner_sold,
+        "answered with the one sale that reached the log"
+    );
+}
+
+#[test]
+fn two_independent_keys_are_never_mistaken_for_one_another() {
+    // Finding F, scenario D. Independence cuts both ways: the same key must not commit twice, but two *different*
+    // keys must not be conflated either. Two handles claim distinct keys concurrently; neither claim shadows the
+    // other (both are fresh, so the ledger is keyed and not global), and the race that follows is lost to
+    // ordering — `VersionConflict` — never to a duplicate claim (`IdempotencyConflict`). Once current, each key
+    // then commits exactly once, and the log holds two separate proofs.
+    let (shop, seed) = Fixture::seeded("distinct-keys");
+    drop(seed);
+    let believed = shop.reopen().version();
+    let gate = std::sync::Barrier::new(2);
+
+    let mut first_store = shop.reopen();
+    let mut second_store = shop.reopen();
+    let outcomes = std::thread::scope(|s| {
+        let first = s.spawn(|| distinct_key_racer(&shop, &gate, &mut first_store, b"R-7", "R-7"));
+        let second = s.spawn(|| distinct_key_racer(&shop, &gate, &mut second_store, b"R-8", "R-8"));
+        vec![
+            first.join().expect("a racing handle finished"),
+            second.join().expect("a racing handle finished"),
+        ]
+    });
+
+    let after_race = shop.reopen();
+    assert_eq!(
+        after_race.version(),
+        believed + 1,
+        "the same-base race took exactly one version"
+    );
+    assert_eq!(
+        after_race.keys().len(),
+        1,
+        "and journaled exactly one of the two independent keys"
+    );
+
+    for (fresh, _, _) in &outcomes {
+        assert!(
+            *fresh,
+            "an independent key is claimed fresh, never replayed from another: {outcomes:?}"
+        );
+    }
+    let winners = outcomes.iter().filter(|(_, said, _)| said.is_ok()).count();
+    assert_eq!(
+        winners, 1,
+        "two writers on one base version serialise to one frame: {outcomes:?}"
+    );
+    for (_, said, _) in &outcomes {
+        if let Err(error) = said {
+            assert_eq!(
+                error.kind,
+                Kind::VersionConflict,
+                "the other key lost to ordering, not to a duplicate: {}",
+                error.kind.code()
+            );
+            assert_ne!(
+                error.kind.code(),
+                code::TX_IDEMPOTENCY_CONFLICT,
+                "an independent request is never called a duplicate"
+            );
+        }
+    }
+
+    // Finish both keys from a current handle. Exactly one is already durable from the race; the other commits
+    // once the handle believes the version the log holds — and neither is refused for duplication.
+    let mut store = shop.reopen();
+    let schema = shop.schema();
+    for (key, reference) in [(b"R-7".as_slice(), "R-7"), (b"R-8".as_slice(), "R-8")] {
+        let named = shop.naming();
+        let sale = Sale::under(&shop, reference, 2);
+        let mut window = Transaction::open(&store);
+        match window
+            .claim(&mut store, key, sale.operation, &sale.identified, &named)
+            .expect("a claim of an independent key")
+        {
+            Claim::Fresh => {
+                sell(&shop, &mut store, &mut window, &sale);
+                window
+                    .commit(&mut store, Some(&schema))
+                    .expect("the missing key commits once the handle is current");
+            }
+            Claim::Replayed(_) => {}
+        }
+    }
+    let state = shop.reopen();
+    assert_eq!(
+        state.keys().len(),
+        2,
+        "two independent keys, two separate proofs"
+    );
+    assert_eq!(
+        state.members(shop.unit("purchase")).len(),
+        2,
+        "each behind its own purchase, neither refused as a duplicate of the other"
+    );
+}
+
+#[test]
+fn the_durable_proof_matches_the_committed_history_after_a_reopen() {
+    // Finding F, scenario E. A proof that only lives in the racing process is a cache, not a guarantee. After a
+    // concurrent same-key race, a cold handle re-reads the log and must expose exactly one key, answer a re-claim
+    // with the receipt the winner made durable, and stay consistent across a second replay — journal and
+    // authoritative state agreeing, with no duplicate committed transaction surfacing.
+    let (shop, seed) = Fixture::seeded("proof-after-reopen");
+    drop(seed);
+    let (believed, outcomes) = race_one_key(&shop);
+    let (winner_version, winner_sold) = outcomes
+        .iter()
+        .find_map(|(_, said, _)| match said {
+            Ok(pair) => Some(pair.clone()),
+            Err(_) => None,
+        })
+        .expect("the race left exactly one winner");
+    assert_eq!(winner_version, believed + 1);
+
+    let mut reopened = shop.reopen();
+    let journal_bytes = shop.scratch.bytes();
+    assert_eq!(
+        reopened.version(),
+        believed + 1,
+        "the log replayed to the committed head"
+    );
+    assert_eq!(reopened.keys().len(), 1, "and proved exactly one key");
+    let named = shop.naming();
+    let sale = Sale::new(&shop, 2);
+    let mut checking = Transaction::open(&reopened);
+    let Claim::Replayed(answer) = checking
+        .claim(
+            &mut reopened,
+            b"R-7",
+            sale.operation,
+            &sale.identified,
+            &named,
+        )
+        .expect("the durable proof answers a cold re-claim")
+    else {
+        panic!(
+            "the key the race committed is missing after a reopen — the proof did not survive the process"
+        );
+    };
+    assert_eq!(
+        answer.outputs, winner_sold,
+        "answered with the receipt the winner wrote, read from the file"
+    );
+
+    // A second cold open replays the same history and surfaces the same single proof.
+    let again = shop.reopen();
+    assert_eq!(again.version(), believed + 1, "replay is stable");
+    assert_eq!(
+        again.keys().len(),
+        1,
+        "no duplicate key surfaced on a second read"
+    );
+    assert_eq!(
+        again.members(shop.unit("purchase")).len(),
+        1,
+        "journal and authoritative state agree"
+    );
+    assert_eq!(
+        shop.scratch.bytes(),
+        journal_bytes,
+        "and re-claiming a proven key appended nothing"
+    );
+}
+
 #[test]
 fn a_call_that_never_happened_records_no_key_and_may_be_made_again() {
     // §8C's fourth case, and the reason the key is staged inside the commit rather than handed over at the claim:
@@ -2453,6 +3757,36 @@ fn every_reserved_transaction_code_fires_from_a_decision_and_no_other_engine_rep
         ),
     ));
 
+    // UAR056: two live instances holding one value of a property the definition declared unique. The duplicate is
+    // made *inside* one write set, which is the case no per-instruction check could see: the cell is legal the
+    // moment it is written, and the state stops being legal once the transaction is whole.
+    let (shop, mut store) = Fixture::seeded("band-unique");
+    let schema = shop.schema();
+    let before = shop.scratch.bytes();
+    let mut clashing = Transaction::open(&store);
+    let twin = store.create(shop.unit("product"));
+    store.write(twin, shop.field("product.sku"), Value::text("MUG-1"));
+    clashing.absorb(&shop.bracket());
+    let error = refused(
+        clashing
+            .commit(&mut store, Some(&schema))
+            .expect_err("one sku cannot belong to two products"),
+        "UAR056",
+    );
+    assert!(error.detail.contains("MUG-1"), "{error}");
+    assert!(
+        error.detail.contains("refused whole"),
+        "the refusal has to say the write set cost nothing: {error}"
+    );
+    assert_eq!(clashing.phase(), Phase::Refused);
+    assert_eq!(
+        shop.scratch.bytes(),
+        before,
+        "a uniqueness refusal must not append, so the log is byte-identical"
+    );
+    assert_eq!(store.commits(), 1, "and the store took no version either");
+    fired.push((code::TX_UNIQUE_CONFLICT, error));
+
     // ---- the audit, from both ends ----
     for (reserved, error) in &fired {
         assert_eq!(
@@ -2513,8 +3847,8 @@ fn every_reserved_transaction_code_fires_from_a_decision_and_no_other_engine_rep
     numbers.sort_unstable();
     assert_eq!(
         numbers,
-        (50..=55).collect::<Vec<u32>>(),
-        "the transaction band is UAR050 to UAR055 with no gaps"
+        (50..=56).collect::<Vec<u32>>(),
+        "the transaction band is UAR050 to UAR056 with no gaps"
     );
     assert!(
         code::TRANSACTION.windows(2).all(|pair| pair[0] < pair[1]),
@@ -2531,6 +3865,7 @@ fn every_reserved_transaction_code_fires_from_a_decision_and_no_other_engine_rep
             "transaction",
             "journal",
             "rollback",
+            "transaction",
             "transaction"
         ],
         "{sites:?}"
@@ -2541,6 +3876,7 @@ fn every_reserved_transaction_code_fires_from_a_decision_and_no_other_engine_rep
         Kind::VersionConflict,
         Kind::NotOpen,
         Kind::IdempotencyConflict,
+        Kind::UniqueConflict,
     ] {
         assert!(
             kind.is_caller_fault(),

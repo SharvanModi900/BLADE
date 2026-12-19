@@ -229,6 +229,17 @@ pub const MEM_RECORD_TOO_LARGE: &str = "UAR045";
 /// refusing it would make every change to a body unopenable. This is the only code in the band that a caller may
 /// ignore knowingly, which is why it is the one that is a fingerprint of a dump rather than of a declaration path.
 pub const MEM_LOGIC_CHANGED: &str = "UAR046";
+/// The store directory is inside another process's claim, so this one was not let in. The claim is a **held
+/// file handle** and not a file whose existence means *someone is here*: the operating system closes it when
+/// its owner returns, panics or is killed, so the refusal clears itself as soon as the other process is gone and
+/// a caller that asks again is not guessing about a state it cannot see. See
+/// [`memory::lock`](crate::memory::lock).
+pub const MEM_STORE_LOCKED: &str = "UAR047";
+/// This handle holds the store for reporting and was asked to change it. A read-only open is the honest way to
+/// paint a frame or audit a directory, and the refusal is what stops that promise from being decorative: the
+/// command that wants to write is the one that has to say so, and not the handle that already decided not to.
+/// Distinct from [`MEM_STORE_LOCKED`], which is another process's doing and clears by asking again.
+pub const MEM_READ_ONLY: &str = "UAR048";
 
 // Transaction engine. These fire in the gap between an activation finishing and its records becoming the
 // state: the call succeeded, and the commit is still refused. A conflict therefore reaches a caller as a
@@ -254,6 +265,15 @@ pub const TX_UNDO_INCOMPLETE: &str = "UAR054";
 /// and running it would make the key a lie, so the request is refused and the caller has to pick a new key. The
 /// refusal costs no version and writes no byte: the log still holds the one answer the key earned.
 pub const TX_IDEMPOTENCY_CONFLICT: &str = "UAR055";
+/// Two live instances would hold one value of a property the definition declared unique — a second `sku` of
+/// `MUG-1`, say. Nothing about the log is wrong and nothing was damaged: the *write set* breaks a promise the
+/// author made, so it is refused whole before a frame is appended and the caller has to change the value or
+/// retire the instance holding it. Checked against the complete working graph, which is why it arrives from a
+/// commit rather than from the instruction that wrote the cell: an insert and the row it collides with can be
+/// two different instructions of one call.
+/// Distinct from [`TX_VERSION_CONFLICT`], which means somebody else moved first and asking again may help; here
+/// asking again gives the same answer until the state or the value changes.
+pub const TX_UNIQUE_CONFLICT: &str = "UAR056";
 
 // Dependency engine, at runtime. These are *not* the `UAR8xx` codes: a cycle or an over-long chain means the
 // author declared derivations with no evaluation order, which a compiler can find in a document. These five
@@ -361,6 +381,8 @@ pub const ALL: &[&str] = &[
     MEM_INDEX_DIVERGED,
     MEM_RECORD_TOO_LARGE,
     MEM_LOGIC_CHANGED,
+    MEM_STORE_LOCKED,
+    MEM_READ_ONLY,
     // Transaction engine.
     TX_VERSION_CONFLICT,
     TX_LOG_SPLICED,
@@ -368,6 +390,7 @@ pub const ALL: &[&str] = &[
     TX_LOG_SHORT,
     TX_UNDO_INCOMPLETE,
     TX_IDEMPOTENCY_CONFLICT,
+    TX_UNIQUE_CONFLICT,
     // Dependency engine, at runtime.
     DEP_IMPACT_LIMIT,
     DEP_ORDER_DISAGREES,
@@ -497,6 +520,8 @@ pub const MEMORY: &[&str] = &[
     MEM_INDEX_DIVERGED,
     MEM_RECORD_TOO_LARGE,
     MEM_LOGIC_CHANGED,
+    MEM_STORE_LOCKED,
+    MEM_READ_ONLY,
 ];
 
 /// The codes the Transaction Engine reports, in `UAR05x` order.
@@ -511,6 +536,7 @@ pub const TRANSACTION: &[&str] = &[
     TX_LOG_SHORT,
     TX_UNDO_INCOMPLETE,
     TX_IDEMPOTENCY_CONFLICT,
+    TX_UNIQUE_CONFLICT,
 ];
 
 /// The codes the Dependency Engine reports about *changes*, in `UAR06x` order.

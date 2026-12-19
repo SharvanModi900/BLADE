@@ -33,6 +33,13 @@
 //! decision this engine makes. Nothing above it knows whether a key was already answered, and nothing below it
 //! — a store that answers a lookup and a journal that writes a frame — has any opinion about which request a
 //! caller is allowed to repeat.
+//!
+//! Stage 3 adds a seventh on the same argument: [`Kind::UniqueConflict`] is decided here and nowhere else. The
+//! memory engine holds cells and does not know which declarations carry a promise, the store knows the version
+//! but not the write set's intent, and an instruction that writes one cell cannot see the row it collides with.
+//! Only the commit decision holds all three — the definition, the whole working graph and the fact that this is
+//! the moment the state becomes durable — so the refusal belongs to this enum even though its subject is a value
+//! rather than the log.
 
 use std::fmt;
 
@@ -59,6 +66,10 @@ pub enum Kind {
     /// An idempotency key this log already holds was offered for a different call. Not the same request, and the
     /// log says so — so neither answering from the stored outputs nor running the call again can be right.
     IdempotencyConflict,
+    /// Two live instances hold, or would hold, one value of a property the definition declared unique. Nothing is
+    /// damaged and nobody else moved first: the write set itself breaks a promise the author made, and it is
+    /// refused whole before a frame reaches the log.
+    UniqueConflict,
 }
 
 impl Kind {
@@ -71,20 +82,30 @@ impl Kind {
             Kind::LogShort => code::TX_LOG_SHORT,
             Kind::UndoIncomplete => code::TX_UNDO_INCOMPLETE,
             Kind::IdempotencyConflict => code::TX_IDEMPOTENCY_CONFLICT,
+            Kind::UniqueConflict => code::TX_UNIQUE_CONFLICT,
         }
     }
 
     /// Whether asking again, against the current state, can succeed.
     ///
-    /// Only three of these are caller faults, and they are the three where the persisted bytes are exactly what
-    /// they should be: a transaction that lost a race, a caller that asked the engine in the wrong order, and a
-    /// caller that re-used one request's name for another. In every case the remedy is in the caller's hands and
-    /// the file needs nothing. The rest mean the log and this process disagree about what happened, and a retry
-    /// would either collide again or overwrite the evidence.
+    /// Only four of these are caller faults, and they are the four where the persisted bytes are exactly what
+    /// they should be: a transaction that lost a race, a caller that asked the engine in the wrong order, a
+    /// caller that re-used one request's name for another, and a write set that breaks a uniqueness declaration.
+    /// In every case the remedy is in the caller's hands and the file needs nothing. The rest mean the log and
+    /// this process disagree about what happened, and a retry would either collide again or overwrite the
+    /// evidence.
+    ///
+    /// [`Kind::UniqueConflict`] joins the caller-fault side on a different footing from the other three: asking
+    /// *again* will not help, because the duplicate is in the state rather than in the timing. What makes the
+    /// remedy the caller's is that nothing needs understanding about the store — the caller changes the value or
+    /// retires the instance holding it, which is an edit to the request rather than a repair to the file.
     pub fn is_caller_fault(self) -> bool {
         matches!(
             self,
-            Kind::VersionConflict | Kind::NotOpen | Kind::IdempotencyConflict
+            Kind::VersionConflict
+                | Kind::NotOpen
+                | Kind::IdempotencyConflict
+                | Kind::UniqueConflict
         )
     }
 
@@ -110,6 +131,10 @@ impl Kind {
             Kind::IdempotencyConflict => {
                 "the key already names a different call: send this one under a new key, or repeat the original \
                  request to be given its stored answer"
+            }
+            Kind::UniqueConflict => {
+                "the value is already in use by a live instance: change this call's value, or erase the \
+                 instance holding it — nothing else will make the two agree"
             }
         }
     }
@@ -296,6 +321,22 @@ impl Error {
         )
     }
 
+    /// Two live instances holding one value of a declaration that promised otherwise. `clash` names the property,
+    /// the value and the pair, because "a duplicate exists" is not an actionable sentence and "`product-1` and
+    /// `product-4` both carry sku `MUG-1`" is. The whole write set is refused, so none of it reached the log.
+    pub fn unique(clash: &crate::memory::Clash) -> Self {
+        Error::new(
+            Kind::UniqueConflict,
+            Loc::field(["transaction", "unique"]),
+            "transaction",
+            format!(
+                "'{}' is declared unique and {} and {} both hold {}; the write set is refused whole, so nothing \
+                 this transaction staged reached the log",
+                clash.path, clash.holders.0, clash.holders.1, clash.value
+            ),
+        )
+    }
+
     /// The store's own verdict, rendered as a diagnostic so `--json` shows the same code, location and hint a
     /// compile-time rejection shows.
     pub fn diagnostic(&self) -> Diagnostic {
@@ -322,13 +363,14 @@ mod tests {
 
     /// Every kind, listed so an omission fails rather than going unnoticed. A `match` in `code` or `hint`
     /// cannot be forgotten the way a registry can, but the *count* against the reserved band can be.
-    const KINDS: [Kind; 6] = [
+    const KINDS: [Kind; 7] = [
         Kind::VersionConflict,
         Kind::LogSpliced,
         Kind::NotOpen,
         Kind::LogShort,
         Kind::UndoIncomplete,
         Kind::IdempotencyConflict,
+        Kind::UniqueConflict,
     ];
 
     #[test]
@@ -367,6 +409,36 @@ mod tests {
         assert!(
             !Kind::UndoIncomplete.is_caller_fault(),
             "a write set that would not undo is this crate's bug, not the caller's mistake"
+        );
+        assert!(
+            Kind::UniqueConflict.is_caller_fault(),
+            "a duplicate is a fact about the state the caller can change, not damage to be reconciled"
+        );
+    }
+
+    #[test]
+    fn a_unique_clash_names_the_property_the_value_and_both_holders() {
+        // "a duplicate exists" is not an actionable sentence. The refusal has to carry enough of the state that a
+        // person can go and fix one of the two rows, which is why this takes the whole clash rather than a count.
+        let clash = crate::memory::Clash {
+            field: crate::identity::fingerprint("shop.unit.product.prop.sku"),
+            path: "shop.unit.product.prop.sku".into(),
+            value: crate::value::Value::text("MUG-1"),
+            holders: (
+                crate::identity::ObjId::new(crate::identity::fingerprint("shop.unit.product"), 1),
+                crate::identity::ObjId::new(crate::identity::fingerprint("shop.unit.product"), 4),
+            ),
+        };
+        let error = Error::unique(&clash);
+        assert_eq!(error.kind, Kind::UniqueConflict);
+        assert_eq!(error.kind.code(), "UAR056");
+        assert_eq!(error.site, "transaction");
+        let rendered = error.to_string();
+        assert!(rendered.contains("prop.sku"), "{rendered}");
+        assert!(rendered.contains("MUG-1"), "{rendered}");
+        assert!(
+            rendered.contains("refused whole"),
+            "the refusal has to say the write set cost nothing: {rendered}"
         );
     }
 

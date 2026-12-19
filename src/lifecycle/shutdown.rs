@@ -2,11 +2,13 @@
 //!
 //! # What was missing, and what is deliberately not added
 //!
-//! Milestone 4 gave a store the ability to *come back* and nothing gave it a way to *go*. There is no lock, no
-//! transaction open across processes and no session table, so there was nothing to release — which is exactly why
-//! this module is short. What a graceful end can add is the two things a killed process cannot: a checkpoint
-//! written from a state that was just verified, and a report saying what the log acknowledged at the moment this
-//! handle stopped being the one that mattered.
+//! Milestone 4 gave a store the ability to *come back* and nothing gave it a way to *go*. There was no
+//! transaction open across processes and no session table, so there was nothing in the file to release — which is
+//! exactly why this module is short. The one thing a departing process does hold is its claim on the directory
+//! ([`Lock`](crate::memory::Lock)), and that goes when the [`Store`] goes rather than through
+//! a protocol: a killed session and a polite one leave the same bytes behind. What a graceful end can add is the
+//! two things a killed process cannot: a checkpoint written from a state that was just verified, and a report
+//! saying what the log acknowledged at the moment this handle stopped being the one that mattered.
 //!
 //! What this module will **not** do is make its own report a condition of recovery. No record is appended on the
 //! way out, no marker is written that a later open looks for, and a store that never sees this function reopens to

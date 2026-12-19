@@ -17,21 +17,21 @@
 //!
 //! # What is deliberately not here
 //!
-//! **No lock.** Nothing in this crate prevents a second process from opening a store, and a lock file that
-//! survives the process that took it is worse than no lock: it turns a crash into a store nobody can open
-//! until a person deletes a file. The alternative chosen here is honest instead of mutual — every commit
-//! states the version it believed ([`Journal::commit_as`](crate::memory::Journal::commit_as)), so the log
-//! either agrees that the world was as the transaction thought or the transaction is refused, and the refusal
-//! lands *before* a byte is appended rather than after.
+//! **No lock manager.** Nothing here arbitrates between processes by polling, renewing a lease, or running a
+//! daemon. What keeps a second process out is an operating-system claim, and it lives one level down:
+//! [`Store`](crate::memory::Store) holds the store directory's `state.uaml` open for its whole lifetime
+//! ([`memory::lock`](crate::memory::lock)), so a stranger is refused
+//! [`UAR047`](crate::diagnostic::code::MEM_STORE_LOCKED) before it stages a record. The objection this module used
+//! to raise against locking — *a lock that survives its owner turns a crash into a store nobody can open until a
+//! person deletes a file* — was answered by making the claim a held handle rather than a file: the kernel closes
+//! handles, and it does not care how a process ended.
 //!
-//! The window that leaves is narrow, and it is stated rather than papered over. Two processes that probe an
-//! untouched tail in the same instant both find the length they expect, so both believe they are first and
-//! both append — an O(1) probe cannot arbitrate a race it is part of. What happens next is loud rather than
-//! silent: the two frames carry the same version, [`Journal::read`](crate::memory::Journal::read) refuses the
-//! log at the second one (`UAR036`, with the byte offset), and `uar memory` says the same. So the collision is
-//! caught at the commit that caused it *or* at the next open, never as a state that quietly mixed two
-//! histories. Closing that last gap needs a writer that outlives its own process, which is what a lock is for
-//! and what this build deliberately does not have.
+//! The version chain stays, because a claim binds only the processes that ask for one. Two writers that ignore it
+//! — a person editing `state.uamj`, a build opening the journal directly, a network share whose server decides
+//! sharing — still collide, and the collision is loud rather than silent: the two frames carry the same version,
+//! [`Journal::read`](crate::memory::Journal::read) refuses the log at the second one (`UAR036`, with the byte
+//! offset), and `uar memory` says the same. So a mixed history is caught at the commit that caused it *or* at the
+//! next open, never as a state that quietly merged two of them.
 //!
 //! **No multi-version history.** A read set is validated against the state the log currently holds, not
 //! against the state as of the version the read happened to see. Keeping old cell values so a reader can be

@@ -1,0 +1,25 @@
+[package]
+name = "first_window"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "DVR Milestone-1 example: a native winit window painted entirely by the DVR GPU pipeline (rect, rounded rect, image, text, a button)."
+license = "MIT"
+publish = false
+
+[[bin]]
+name = "first_window"
+path = "src/main.rs"
+
+# The composition root: it is the one place that names dvr-window and dvr-render together, wiring a window to
+# a renderer. It depends on neither winit nor wgpu directly — the DVR crates own those — so the example reads
+# as an application would. `image` is used only to synthesise a PNG in memory so the image pipeline is shown
+# without committing a binary asset to the repository.
+[dependencies]
+dvr-core = { path = "../dvr-core" }
+dvr-window = { path = "../dvr-window" }
+dvr-render = { path = "../dvr-render" }
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[lints.clippy]
+all = "warn"

@@ -485,8 +485,9 @@ fn check(
         None
     } else {
         // A checkpoint is a claim about a version. The only way to test the claim offline is to refuse to
-        // believe it and replay the journal from the first transaction, which is what this does.
-        let (_, replay) = Journal::attach(&Store::journal_path(dir), header)?;
+        // believe it and replay the journal from the first transaction, which is what this does. Read-only on
+        // purpose: an audit that found a torn tail reports it, and the bytes stay for a writer to decide over.
+        let replay = Journal::read(&Store::journal_path(dir), header)?;
         let mut whole = Graph::new();
         for frame in &replay.frames {
             whole.fold_all(&frame.records)?;

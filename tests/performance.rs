@@ -34,10 +34,29 @@
 //! asked that the abort path's graph copy be named and measured instead of quietly traded away, so the commit test
 //! counts the records an aborted activation throws away, the instances its restored graph holds, and proves the log
 //! never noticed.
+//!
+//! # The two scale tests, which are `#[ignore]`d
+//!
+//! Milestone 4's audit closure asked for a measured baseline before anything is optimized, and a baseline does not
+//! fit the table above: the cost it records grows with the state, so the suite that must stay fast cannot carry it.
+//! Both tests therefore sit behind `--ignored`, print timings and assert no duration.
+//!
+//! ```text
+//! cargo test --release --test performance -- --ignored --nocapture --test-threads=1
+//! ```
+//!
+//! | test | what it measures | run cost here |
+//! |---|---|---|
+//! | [`the_milestone_4_memory_baseline`] | population, single-cell update latency, write-set ladder, commit components, sizes, reopen, checkpoint, raw journal append, at 1 000 / 10 000 / 100 000 rows | about three minutes |
+//! | [`a_bigger_store_meets_the_encoding_limits`] | where the format refuses: one frame, one checkpoint, one encoded section, and the wall-clock curve of a growing store | about three and a half minutes |
+//!
+//! What they found is written up in [`docs/benchmarks/milestone-4-memory-baseline.md`], including the two limits
+//! neither constant reveals on its own: a snapshot carries the whole state as one `MAX_BLOB` field, and a section
+//! the writer accepts is a section the reader refuses above `MAX_ITEMS`.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value as Json, json};
 use uar::Artifact;
@@ -46,9 +65,9 @@ use uar::dependency::Observer;
 use uar::diagnostic::Loc;
 use uar::execution::{Caller, Engine, Focus, Host, Limits, LiveState, Request, Runtime, Shows};
 use uar::experience::{Ask, Frame, Tree};
-use uar::identity::ObjId;
+use uar::identity::{ObjId, SymbolId};
 use uar::lifecycle::{Opening, expect, startup};
-use uar::memory::{MAX_FRAME, Record, Store};
+use uar::memory::{Graph, Indexes, JOURNAL_FILE, Journal, MAX_FRAME, Record, Schema, Store};
 use uar::value::Value;
 
 // ----- the harness: one shop, one generated definition, and a number a reader can check
@@ -146,6 +165,8 @@ fn sku_at(nth: usize) -> String {
 ///
 /// The rows are the shop's own declaration exercised through [`Host`], which is the boundary both the memory
 /// engine and the transient state answer through — so the same helper serves a journaled store and a `LiveState`.
+/// Numbering starts at zero because every caller of this one measures a single shelf; the baseline below needs a
+/// row that keeps counting across batches and so calls [`shelve`](Baseline::shelve) directly.
 fn stock<H>(rt: &Runtime, state: &mut H, count: usize) -> Vec<ObjId>
 where
     H: Host,
@@ -1162,6 +1183,716 @@ fn a_rename_moves_two_records_per_instance_and_one_step() {
             ("carried by", committed[1].to_string()),
         ],
     );
+}
+
+// ----- milestone 4 memory baseline
+//
+// Every section above counts work and refuses to time it, for the reason `Limits` gives: a budget that reads the
+// clock makes an application's outcome depend on the machine that ran it. This section is the one place that does
+// read the clock, because an audit of the Memory Engine also has to say what a commit, an append and a recovery
+// *cost*, and the plan's rule 12 forbids quoting a number nobody measured.
+//
+// It asserts nothing about time — no threshold, no ratio between two sizes, no comparison between two runs — so a
+// slower machine produces a different report and a valid one. What it does assert is about state: a store that was
+// populated, checkpointed, closed and reopened has to come back with the digest it held, because a measurement of
+// a broken engine is not a baseline.
+//
+// Both tests are `#[ignore]`d rather than ordinary because they are slow by construction: the 100 000-row case
+// commits twenty times and a commit's cost *is* the subject. A reader reproduces the report with
+//
+// ```text
+// cargo test --release --test performance -- --ignored --nocapture
+// ```
+
+/// Time one call and hand back both the elapsed time and whatever it returned.
+fn timed<T>(call: impl FnOnce() -> T) -> (Duration, T) {
+    let started = Instant::now();
+    let value = call();
+    (started.elapsed(), value)
+}
+
+/// One printed number, in the shape the report's tables are pasted from.
+fn report(name: &str, value: &str) {
+    println!("  {name:<22} {value}");
+}
+
+/// A duration in microseconds, which is the resolution a commit needs.
+fn micros(elapsed: Duration) -> String {
+    format!("{:.1}", elapsed.as_secs_f64() * 1_000_000.0)
+}
+
+/// A duration in milliseconds, for the operations that are measured in whole milliseconds.
+fn millis(elapsed: Duration) -> String {
+    format!("{:.2}", elapsed.as_secs_f64() * 1_000.0)
+}
+
+/// Bytes in kibibytes, because a journal size in raw bytes is a number nobody can read off a screen.
+fn kib(bytes: u64) -> String {
+    format!("{:.1} KiB", bytes as f64 / 1_024.0)
+}
+
+/// `min / p50 / p95 / max / mean` in microseconds. Spread rather than a mean, because the interesting fact about a
+/// commit that occasionally takes forty times longer is that it happened at all.
+fn spread(samples: &[Duration]) -> String {
+    let mut sorted = samples.to_vec();
+    sorted.sort();
+    let last = sorted.len() - 1;
+    let at = |fraction: f64| -> Duration { sorted[((last as f64 * fraction).round()) as usize] };
+    let mean = sorted.iter().sum::<Duration>() / sorted.len() as u32;
+    format!(
+        "min {} / p50 {} / p95 {} / max {} / mean {} us",
+        micros(at(0.0)),
+        micros(at(0.50)),
+        micros(at(0.95)),
+        micros(sorted[last]),
+        micros(mean),
+    )
+}
+
+/// The shared inputs of every baseline row: one compiled definition, the schema its declaration authorises, and
+/// the symbols the workload touches resolved once so no lookup lands inside a timed section.
+struct Baseline {
+    rt: Runtime,
+    schema: Schema,
+    product: SymbolId,
+    /// The six stored properties of a product row, in the order `shelve` writes them.
+    fields: Vec<SymbolId>,
+    /// `product.stock`, the cell a single-object update writes.
+    stock: SymbolId,
+}
+
+impl Baseline {
+    fn new() -> Baseline {
+        let rt = Runtime::new(built(&shop_source())).expect("shop's artifact loads");
+        let mut fields = Vec::with_capacity(6);
+        for path in [
+            "product.sku",
+            "product.name",
+            "product.price",
+            "product.stock",
+            "product.reserved",
+            "product.listed",
+        ] {
+            fields.push(
+                rt.field(path)
+                    .unwrap_or_else(|| panic!("shop declares {path}")),
+            );
+        }
+        let stock = fields[3];
+        Baseline {
+            product: rt.unit("product").expect("shop declares a product unit"),
+            schema: Schema::of(&rt.ir),
+            fields,
+            stock,
+            rt,
+        }
+    }
+
+    /// Stage `count` product rows whose skus begin at `first`.
+    ///
+    /// [`stock`] numbers from zero every call, which is right for a single shelf and wrong here: twenty batches
+    /// of five thousand rows would all claim `SKU-0000`, and a uniqueness scan over twenty duplicates measures a
+    /// different shape of work than a uniqueness scan over a hundred thousand distinct values.
+    fn shelve(&self, store: &mut Store, first: usize, count: usize) {
+        for nth in first..first + count {
+            let row = store.create(self.product);
+            for (index, field) in self.fields.iter().enumerate() {
+                let value = match index {
+                    0 => Value::text(sku_at(nth)),
+                    1 => Value::text(format!("Item {nth}")),
+                    2 => Value::decimal(1250, 2),
+                    3 => Value::Int(10),
+                    4 => Value::Int(3),
+                    _ => Value::Bool(true),
+                };
+                store.write(row, *field, value);
+            }
+        }
+    }
+
+    /// One size's row: population, ordinary transactions, the components a commit is built from, and recovery
+    /// with and without a checkpoint.
+    fn measure(&self, size: usize) {
+        println!("size {size} rows");
+        let dir = Dir::new("baseline");
+        let batch = 5_000.min(size);
+        let updates = if size >= 100_000 {
+            30
+        } else if size >= 10_000 {
+            100
+        } else {
+            200
+        };
+        let rounds = if size >= 100_000 {
+            1
+        } else if size >= 10_000 {
+            2
+        } else {
+            3
+        };
+
+        // 1. Initial population, and the cost of an ordinary transaction reported separately from it. Seeding a
+        //    shelf once is a migration-shaped expense; a click that moves one cell is the cost an application pays
+        //    a million times, and a baseline that blurs the two says nothing about either.
+        let started = Instant::now();
+        let mut batches = Vec::new();
+        let mut placed = 0;
+        let mut records = 0;
+        let mut frame_bytes = 0;
+        let mut timings = Vec::with_capacity(updates);
+        let mut sets = Vec::new();
+        let (held, journal, objects);
+        {
+            let mut opened = startup(&self.rt.ir, dir.path(), Opening::ACT)
+                .expect("a baseline directory comes up");
+            while placed < size {
+                let take = batch.min(size - placed);
+                self.shelve(opened.store_mut(), placed, take);
+                let (elapsed, receipt) = timed(|| {
+                    let at = opened.store().version();
+                    opened
+                        .store_mut()
+                        .commit_as(at)
+                        .expect("a population batch is one transaction")
+                });
+                records += receipt.records;
+                frame_bytes = receipt.frame_bytes;
+                batches.push(elapsed);
+                placed += take;
+            }
+            let population = started.elapsed();
+            let rows = opened.store().state().members(self.product).to_vec();
+            report(
+                "population",
+                &format!(
+                    "{} commit(s), {records} records, {} ms total, {} us per row, last batch {} ms",
+                    batches.len(),
+                    millis(population),
+                    micros(population / size as u32),
+                    millis(batches[batches.len() - 1]),
+                ),
+            );
+
+            // 2. A single-object update: the smallest transaction an application makes, and the one a commit
+            //    budget is really about.
+            for nth in 0..updates {
+                let row = rows[nth % rows.len()];
+                opened
+                    .store_mut()
+                    .write(row, self.stock, Value::Int(10 + nth as i64));
+                let (elapsed, receipt) = timed(|| {
+                    let at = opened.store().version();
+                    opened
+                        .store_mut()
+                        .commit_as(at)
+                        .expect("a one-cell update commits")
+                });
+                frame_bytes = receipt.frame_bytes;
+                timings.push(elapsed);
+            }
+            report(
+                "update n records",
+                &format!(
+                    "n={updates} frame {frame_bytes} bytes, {}",
+                    spread(&timings)
+                ),
+            );
+
+            // 3. Write sets from one cell to a thousand, which is where an O(state) commit either disappears
+            //    behind the fixed cost or starts to dominate it.
+            for width in [1usize, 10, 100, 1_000] {
+                let mut timings = Vec::with_capacity(rounds);
+                let mut staged = 0;
+                for round in 0..rounds {
+                    for offset in 0..width {
+                        let row = rows[(offset * 31 + round * 7) % rows.len()];
+                        opened
+                            .store_mut()
+                            .write(row, self.stock, Value::Int(offset as i64));
+                    }
+                    let (elapsed, receipt) = timed(|| {
+                        let at = opened.store().version();
+                        opened
+                            .store_mut()
+                            .commit_as(at)
+                            .expect("a write set commits")
+                    });
+                    staged = receipt.records;
+                    timings.push(elapsed);
+                }
+                sets.push((width, staged, spread(&timings)));
+            }
+            for (width, staged, line) in &sets {
+                // Fewer records than writes is normal and is the store's own rule: a write that leaves a cell
+                // holding the value it already held stages nothing, because there is nothing for the log to
+                // remember. Reporting both numbers keeps that visible instead of hiding it behind a width.
+                report(
+                    &format!("write set {width:>5}"),
+                    &format!("n={rounds} {staged} of {width} writes became records, {line}"),
+                );
+            }
+
+            // 4. The parts a commit is made of, called one at a time on the state the population left behind.
+            //    This is the attribution the milestone asked for: if a commit costs more than these four summed,
+            //    the difference is the file.
+            objects = opened.store().state().objects();
+            let (clone, cloned) = timed(|| opened.store().state().clone());
+            let (digest, digest_value) = timed(|| {
+                opened
+                    .store()
+                    .digest()
+                    .expect("the committed state digests")
+            });
+            let (index, built) = timed(|| {
+                Indexes::build(opened.store().state(), opened.store().version())
+                    .expect("the derived index builds")
+            });
+            let (clash, found) = timed(|| {
+                opened
+                    .store()
+                    .clash(&self.schema)
+                    .expect("the uniqueness scan runs")
+            });
+            assert!(
+                found.is_none(),
+                "a shelf of distinct skus must not report a clash"
+            );
+            drop((cloned, built));
+            report(
+                "component clone",
+                &format!("{} us for {objects} objects", micros(clone)),
+            );
+            report("component digest", &format!("{} us", micros(digest)));
+            report("component indexes", &format!("{} us", micros(index)));
+            report("component clash", &format!("{} us", micros(clash)));
+
+            journal = opened.store().journal_bytes();
+            held = digest_value;
+            report(
+                "sizes",
+                &format!(
+                    "journal {} for {objects} objects ({} bytes per object), {records} records seeded",
+                    kib(journal),
+                    journal / objects as u64,
+                ),
+            );
+        }
+
+        // 5. Recovery with no checkpoint at all: the whole log is folded, and this is the number that grows with
+        //    a store's life rather than its size.
+        let (before_cost, reader) = timed(|| {
+            startup(&self.rt.ir, dir.path(), Opening::READ).expect("the directory comes back")
+        });
+        let bare = reader.recovered().clone();
+        assert_eq!(
+            reader.store().digest().expect("a recovered state digests"),
+            held,
+            "a replay returns the state the log was written from"
+        );
+        report(
+            "reopen no checkpoint",
+            &format!(
+                "{} ms over {} frame(s) / {} record(s) from version {}",
+                millis(before_cost),
+                bare.replayed,
+                bare.records,
+                bare.checkpoint_version,
+            ),
+        );
+        drop(reader);
+
+        // 6. The checkpoint itself, and the same reopen afterwards. Both costs are printed because the trade is
+        //    the whole argument for checkpoints: a file written now against a replay paid later.
+        //
+        //    A checkpoint can also be refused, and that is a measurement rather than a failure to report. The
+        //    snapshot writes the encoded graph as one field, and the format carries a field of at most
+        //    `MAX_BLOB` bytes, so a state whose encoding passes 1 MiB has no checkpoint available to it at all —
+        //    the encoded length is therefore printed beside the answer, which is what makes the ceiling's
+        //    arithmetic checkable from the report alone.
+        let (reopen_cost, mut opened) = timed(|| {
+            startup(&self.rt.ir, dir.path(), Opening::ACT)
+                .expect("the directory comes back for writing")
+        });
+        report("reopen for writing", &format!("{} ms", millis(reopen_cost)));
+        let encoded = opened
+            .store()
+            .state()
+            .encode()
+            .expect("the committed state encodes, since the same bytes give its digest");
+        report(
+            "encoded state",
+            &format!("{} for {objects} objects", kib(encoded.len() as u64)),
+        );
+        drop(encoded);
+        let (elapsed, checkpoint) = timed(|| opened.store_mut().checkpoint());
+        match checkpoint {
+            Ok(path) => {
+                let bytes = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+                report(
+                    "checkpoint write",
+                    &format!(
+                        "{} ms, {} written to {}",
+                        millis(elapsed),
+                        kib(bytes),
+                        path.file_name().expect("a named file").display(),
+                    ),
+                );
+                let (after_cost, reader) = timed(|| {
+                    startup(&self.rt.ir, dir.path(), Opening::READ)
+                        .expect("the checkpointed directory comes back")
+                });
+                let kept = reader.recovered().clone();
+                assert_eq!(
+                    reader
+                        .store()
+                        .digest()
+                        .expect("a checkpointed recovery digests"),
+                    held,
+                    "a checkpoint plus its tail returns the same state as the whole log"
+                );
+                report(
+                    "reopen checkpointed",
+                    &format!(
+                        "{} ms over {} frame(s) / {} record(s) from version {}, snapshot {}",
+                        millis(after_cost),
+                        kept.replayed,
+                        kept.records,
+                        kept.checkpoint_version,
+                        kib(bytes),
+                    ),
+                );
+            }
+            Err(error) => {
+                report(
+                    "checkpoint write",
+                    &format!(
+                        "refused after {} ms: {:?} {} : {}",
+                        millis(elapsed),
+                        error.kind,
+                        error.kind.code(),
+                        error,
+                    ),
+                );
+                report(
+                    "reopen checkpointed",
+                    "not measured, because nothing was written to reopen from",
+                );
+            }
+        }
+    }
+
+    /// What an append and its `sync_all` cost with none of the store's reasoning around it: a journal on its own,
+    /// frames of one to a thousand records, the record vectors built before any clock is started.
+    fn journal(&self) {
+        println!("journal append (a log on its own: no clone, no digest, no index)");
+        let header = expect(&self.rt.ir);
+        for width in [1usize, 10, 100, 1_000] {
+            let dir = Dir::new("append");
+            let path = dir.path().join(JOURNAL_FILE);
+            let mut journal =
+                Journal::create(&path, &header).expect("an empty journal takes its header frame");
+            let rounds = 300;
+            let frames: Vec<Vec<Record>> = (0..rounds)
+                .map(|round| {
+                    (0..width)
+                        .map(|nth| {
+                            Record::create(ObjId::new(
+                                self.product,
+                                1 + (round * width + nth) as u64,
+                            ))
+                        })
+                        .collect()
+                })
+                .collect();
+            let mut timings = Vec::with_capacity(rounds);
+            let mut written = 0;
+            for frame in &frames {
+                let (elapsed, bytes) = timed(|| journal.commit(frame).expect("a frame appends"));
+                written += bytes;
+                timings.push(elapsed);
+            }
+            let replay = Journal::read(&path, &header).expect("what was appended reads back");
+            assert_eq!(
+                replay.commits(),
+                rounds,
+                "every frame is there to be folded"
+            );
+            report(
+                &format!("frame {width:>5} records"),
+                &format!(
+                    "n={rounds} {} bytes per frame, {} per record, {}",
+                    written / rounds,
+                    written / rounds / width.max(1),
+                    spread(&timings),
+                ),
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "scale baseline: prints timings and asserts no number"]
+fn the_milestone_4_memory_baseline() {
+    let base = Baseline::new();
+    println!("== uar milestone 4 memory baseline ==");
+    report(
+        "definition",
+        "examples/shop.uar, six stored cells per product row",
+    );
+    report(
+        "profile",
+        "cargo test --release (opt-level 3, lto fat, codegen-units 1)",
+    );
+    report(
+        "platform",
+        &format!(
+            "{} {} {}-bit, {} logical CPU(s)",
+            std::env::consts::OS,
+            std::env::consts::ARCH,
+            usize::BITS,
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(0),
+        ),
+    );
+    report(
+        "limits",
+        &format!(
+            "MAX_FRAME {} bytes per transaction, MAX_BLOB {} bytes per field, MAX_ITEMS {} items per section",
+            MAX_FRAME,
+            uar::memory::codec::MAX_BLOB,
+            uar::memory::codec::MAX_ITEMS,
+        ),
+    );
+    for size in [1_000usize, 10_000, 100_000] {
+        base.measure(size);
+    }
+    base.journal();
+}
+
+/// The three ceilings a store can reach, found by walking into them rather than by reading the constants: what one
+/// transaction may hold, how large a state may become before it cannot be checkpointed, and how large before it
+/// cannot be written down at all.
+#[test]
+#[ignore = "limit probe: grows state and write sets until the encoding or the frame refuses"]
+fn a_bigger_store_meets_the_encoding_limits() {
+    let base = Baseline::new();
+    println!("== uar milestone 4 limit probe ==");
+
+    // The frame ceiling. A transaction bigger than `MAX_FRAME` is refused before a byte of it reaches the log, so
+    // the number a caller wants is how many records fit — and that depends entirely on the record's shape. The
+    // size is therefore measured from a commit of the *same* shape being staged afterwards: a create plus six
+    // writes costs three times what a bare create costs, and arithmetic done on the wrong shape accepts a frame it
+    // should have refused. That mistake is left visible in the report rather than hidden.
+    let dir = Dir::new("frame");
+    let mut opened =
+        startup(&base.rt.ir, dir.path(), Opening::ACT).expect("the probe directory comes up");
+    let mixed = {
+        base.shelve(opened.store_mut(), 0, 1_000);
+        let at = opened.store().version();
+        opened
+            .store_mut()
+            .commit_as(at)
+            .expect("a thousand rows seed the store")
+    };
+    let per_write = (mixed.frame_bytes / mixed.records).max(1);
+    for _ in 0..1_000 {
+        opened.store_mut().create(base.product);
+    }
+    let at = opened.store().version();
+    let bare = opened
+        .store_mut()
+        .commit_as(at)
+        .expect("a thousand bare creates are one transaction");
+    let per_create = (bare.frame_bytes / bare.records).max(1);
+    let ceiling = MAX_FRAME / per_create;
+    report(
+        "bytes per record",
+        &format!(
+            "{per_write} for a create plus six writes, {per_create} for a bare create, so one frame holds about {ceiling} creates"
+        ),
+    );
+    let before = opened.store().journal_bytes();
+    let over = ceiling + ceiling / 4;
+    for _ in 0..over {
+        opened.store_mut().create(base.product);
+    }
+    let refused = opened.store_mut().commit().err();
+    report(
+        "frame ceiling",
+        &format!(
+            "{over} creates in one transaction, {} bytes claimed, gave {}",
+            over * per_create,
+            refused
+                .map(|error| format!("{:?} {}", error.kind, error.kind.code()))
+                .unwrap_or_else(|| "an accepted frame".to_string()),
+        ),
+    );
+    report(
+        "refusal cost",
+        &format!(
+            "the log holds {} after {} commits, exactly the {} it held before, so the refused frame wrote nothing",
+            kib(opened.store().journal_bytes()),
+            opened.store().commits(),
+            kib(before),
+        ),
+    );
+    drop(opened);
+
+    // The checkpoint ceiling, which is tighter than either of the other two and easy to miss because nothing in
+    // the store's own vocabulary suggests it: a snapshot carries the whole encoded graph as one field, so
+    // `MAX_BLOB` — a limit declared for a property's text — decides the largest store that can be checkpointed.
+    // Growing a store a batch at a time and checkpointing after each batch finds the row where it stops, and
+    // reports the encoding at the last checkpoint that worked as well as the one that did not.
+    let shelf = Dir::new("snapshot");
+    let mut opened = startup(&base.rt.ir, shelf.path(), Opening::ACT)
+        .expect("the snapshot probe directory comes up");
+    let batch = 250;
+    let mut placed = 0;
+    let mut kept: Option<(usize, u64)> = None;
+    let mut stopped = None;
+    while placed < 20_000 {
+        base.shelve(opened.store_mut(), placed, batch);
+        opened
+            .store_mut()
+            .commit()
+            .expect("a snapshot probe batch is one transaction");
+        placed += batch;
+        let width = opened
+            .store()
+            .state()
+            .encode()
+            .expect("the state encodes")
+            .len() as u64;
+        match opened.store_mut().checkpoint() {
+            Ok(_) => kept = Some((placed, width)),
+            Err(error) => {
+                stopped = Some((placed, width, error));
+                break;
+            }
+        }
+    }
+    if let Some((rows, width)) = kept {
+        report(
+            "checkpoint ceiling",
+            &format!(
+                "last checkpoint at {rows} rows, whose state encoded to {width} bytes against a field limit of {}",
+                uar::memory::codec::MAX_BLOB,
+            ),
+        );
+    }
+    report(
+        "first refusal",
+        &match stopped {
+            Some((rows, width, error)) => format!(
+                "{rows} rows, {width} encoded bytes: {:?} {} : {error}",
+                error.kind,
+                error.kind.code(),
+            ),
+            None => "checkpointed 20 000 rows without refusing".to_string(),
+        },
+    );
+    drop(opened);
+
+    // The section ceiling, measured on a bare graph rather than on a store, because the two sides of the format
+    // do not agree and a store cannot show it: `encode` writes each of its five sections behind one length
+    // prefix, and a prefix refuses only past `u32::MAX`, while `decode` refuses the same count above
+    // `MAX_ITEMS`. A state whose cell section passes the reader's bound therefore still digests, still commits
+    // and still answers every query — and cannot be read back from an image.
+    //
+    // Every cell sits on one instance, which is what makes this cheap and what makes the same measurement
+    // expensive if written the ordinary way: creating an instance scans that unit's member list, so a million
+    // instances cost a million scans (measured on this machine at 986 s for 1 048 577 of them), while a million
+    // fields on one instance cost one insert each. The section counts cells either way, so the count being
+    // proved is the same count.
+    let mut thin = Graph::default();
+    let cells = uar::memory::codec::MAX_ITEMS + 1;
+    let one = thin.create(base.product);
+    let started = Instant::now();
+    for nth in 0..cells {
+        Host::write(&mut thin, one, SymbolId(1 + nth as u64), Value::Int(1));
+    }
+    let built = started.elapsed();
+    let image = thin
+        .encode()
+        .expect("the writer's bound is u32::MAX, so a section of a million cells encodes");
+    let back = Graph::decode(&image);
+    report(
+        "section ceiling",
+        &format!(
+            "{} cells on one instance, built in {} ms, encoded to {}, decoded as {}",
+            thin.cells(),
+            millis(built),
+            kib(image.len() as u64),
+            match back {
+                Some(graph) => format!("a graph holding {} cells", graph.cells()),
+                None => "nothing, because the reader refuses above MAX_ITEMS".to_string(),
+            },
+        ),
+    );
+    drop(thin);
+    drop(image);
+
+    // The store walk, capped. Growing a journaled store shows what the linear commit costs in wall-clock terms
+    // as the state it reasons about grows, and where the machine gives up before the format does. On the run
+    // this baseline was taken from, the walk passed 225 000 rows without any refusal — one commit there took
+    // about five minutes on a machine short of free memory — so it stops at 150 000 rows and reports the curve
+    // it measured rather than a ceiling it cannot reach in a reasonable time.
+    let store = Dir::new("state");
+    let mut opened = startup(&base.rt.ir, store.path(), Opening::ACT)
+        .expect("the state probe directory comes up");
+    let batch = 5_000;
+    let target = 150_000;
+    let mut placed = 0;
+    let mut timings = Vec::new();
+    let started = Instant::now();
+    while placed < target {
+        base.shelve(opened.store_mut(), placed, batch);
+        let (elapsed, outcome) = timed(|| opened.store_mut().commit());
+        match outcome {
+            Ok(_) => {
+                placed += batch;
+                timings.push(elapsed);
+                println!(
+                    "  .. {placed} rows committed in {} s, journal {}, {} cells, this batch {} ms",
+                    started.elapsed().as_secs_f64().round(),
+                    kib(opened.store().journal_bytes()),
+                    opened.store().state().cells(),
+                    millis(elapsed),
+                );
+            }
+            Err(error) => {
+                report(
+                    "state refusal",
+                    &format!(
+                        "at {placed} rows: {:?} {} : {error}",
+                        error.kind,
+                        error.kind.code(),
+                    ),
+                );
+                break;
+            }
+        }
+    }
+    if !timings.is_empty() {
+        let first = timings[0];
+        let last = timings[timings.len() - 1];
+        report(
+            "state walk",
+            &format!(
+                "{placed} rows in {} s, {} cells, journal {}, first batch {} ms and last {} ms",
+                started.elapsed().as_secs_f64().round(),
+                opened.store().state().cells(),
+                kib(opened.store().journal_bytes()),
+                millis(first),
+                millis(last),
+            ),
+        );
+        report(
+            "walk limit",
+            "stopped by design at 150 000 rows, not by a refusal",
+        );
+    }
 }
 
 /// The two versions `shop_v2.uar` declares a step between.

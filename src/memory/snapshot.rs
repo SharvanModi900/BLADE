@@ -165,6 +165,33 @@ impl Snapshot {
     /// here rather than filtered out by the caller, because every one of its identities would mean something
     /// else and the graph would still look readable.
     pub fn read(path: &Path, expect: &StoreHeader) -> Result<Checkpoint, Error> {
+        let (found, version, image) = Self::parts(path)?;
+        found.check(expect)?;
+        let graph = Graph::decode(&image)
+            .ok_or_else(|| damaged(path, "the checkpoint's state image is not a graph"))?;
+        Ok(Checkpoint {
+            version,
+            graph,
+            path: path.to_path_buf(),
+        })
+    }
+
+    /// What a checkpoint file claims about the store it came from, without its state.
+    ///
+    /// Every byte is verified the way [`read`](Snapshot::read) verifies them — the magic, and the digest over
+    /// header, version and image — and then the image is put down unread. This is the route for a caller that
+    /// needs a directory's *identity* and no longer has a journal to ask: a checkpoint is the one file there
+    /// whose digest still makes an identity claim provable rather than merely plausible.
+    pub fn head(path: &Path) -> Result<StoreHeader, Error> {
+        Ok(Self::parts(path)?.0)
+    }
+
+    /// A checkpoint's three believed parts: its store header, its version and its raw state image.
+    ///
+    /// Shared by the two readers above so that a header is only ever believed by the route that also believes
+    /// a graph. No expectation is weighed here, because whose store this is is the caller's question and this
+    /// one answers only whether the bytes hold together.
+    fn parts(path: &Path) -> Result<(StoreHeader, u64, Vec<u8>), Error> {
         let bytes = fs::read(path).map_err(|error| io(Kind::Unreadable, path, &error))?;
         let mut src = Reader::new(&bytes);
         if src.u32() != Some(MAGIC) {
@@ -213,14 +240,7 @@ impl Snapshot {
         }
         let found = StoreHeader::decode(&header_bytes)
             .ok_or_else(|| damaged(path, "the checkpoint's store header is not readable"))?;
-        found.check(expect)?;
-        let graph = Graph::decode(&image)
-            .ok_or_else(|| damaged(path, "the checkpoint's state image is not a graph"))?;
-        Ok(Checkpoint {
-            version,
-            graph,
-            path: path.to_path_buf(),
-        })
+        Ok((found, version, image))
     }
 
     /// Take the newest checkpoint that can be believed, and say what was refused to get there.

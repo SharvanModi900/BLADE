@@ -58,6 +58,10 @@ pub enum Kind {
     IndexDiverged,
     /// A record is too large to frame.
     RecordTooLarge,
+    /// Another process is inside the store directory, holding the claim this one would need.
+    InUse,
+    /// This handle was opened to report a state, so it is not allowed to put bytes in the directory.
+    ReadOnly,
 }
 
 impl Kind {
@@ -80,6 +84,8 @@ impl Kind {
             Kind::TypeRefused => code::MEM_TYPE_REFUSED,
             Kind::IndexDiverged => code::MEM_INDEX_DIVERGED,
             Kind::RecordTooLarge => code::MEM_RECORD_TOO_LARGE,
+            Kind::InUse => code::MEM_STORE_LOCKED,
+            Kind::ReadOnly => code::MEM_READ_ONLY,
         }
     }
 
@@ -97,6 +103,12 @@ impl Kind {
                 | Kind::TypeRefused
                 | Kind::ValueUnencodable
                 | Kind::RecordTooLarge
+                // The one caller fault in which nothing about the caller's *request* was wrong: what makes it
+                // retryable is that the other process owns nothing over this one. Its claim is a handle, so it
+                // is gone when the other process is, and asking again is precisely the right action — unlike
+                // every non-caller fault here, which no amount of asking can clear.
+                | Kind::InUse
+                | Kind::ReadOnly
         )
     }
 
@@ -129,6 +141,12 @@ impl Kind {
             Kind::IndexDiverged => "rebuild the derived indexes; they are answers, not facts",
             Kind::RecordTooLarge => {
                 "one transaction must fit the log's frame; split the write into batches"
+            }
+            Kind::InUse => {
+                "nothing is wrong with the store: finish or close the other process, then ask again"
+            }
+            Kind::ReadOnly => {
+                "this handle was opened to report the store; open it for writing to change it"
             }
         }
     }
@@ -291,6 +309,8 @@ mod tests {
             Kind::TypeRefused,
             Kind::IndexDiverged,
             Kind::RecordTooLarge,
+            Kind::InUse,
+            Kind::ReadOnly,
         ];
         // One code in the band is not a refusal. `UAR046` warns about a definition fingerprint, which this engine
         // cannot compute — it holds records and no IR — so it is reported by whoever has both a store and a
@@ -378,6 +398,14 @@ mod tests {
             "a spliced log is damage, not a bad ask"
         );
         assert!(!Kind::Unwritable.is_caller_fault());
+        assert!(
+            Kind::ReadOnly.is_caller_fault(),
+            "a write through a reporting handle is the caller's own mistake, and it has a fix"
+        );
+        assert!(
+            Kind::InUse.is_caller_fault(),
+            "a busy store is the rare fault that clears by asking again later"
+        );
     }
 
     #[test]
@@ -399,6 +427,8 @@ mod tests {
             Kind::TypeRefused,
             Kind::IndexDiverged,
             Kind::RecordTooLarge,
+            Kind::InUse,
+            Kind::ReadOnly,
         ];
         for kind in kinds {
             let error = Error::new(kind, Loc::Whole, "test", "the detail");

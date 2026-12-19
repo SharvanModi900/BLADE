@@ -1,0 +1,29 @@
+[package]
+name = "dvr-render"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "DVR renderer: a wgpu/WGSL painting backend for rectangles, rounded rectangles, images and text on a surface."
+license = "MIT"
+publish = false
+
+# dvr-render is the GPU layer. It depends on wgpu + the asset decoders and nothing window-specific: it is
+# handed a platform window handle (an Arc<Window> from dvr-window) and turns it into a surface, so the
+# windowing backend and the painting backend stay independently replaceable.
+[dependencies]
+dvr-core = { path = "../dvr-core" }
+# Milestone 2: the renderer turns a scene snapshot into a display list. It consumes dvr-scene's GPU-free
+# snapshot/paint vocabulary; the scene never depends back on wgpu, so this edge is the only place the two
+# layers meet and the scene stays independently testable headless.
+dvr-scene = { path = "../dvr-scene" }
+# wgpu 24 is the current mature, stable surface API. The 25/31 series is a fresh major redesign that moves
+# SurfaceError, makes get_current_texture infallible, and reshapes pipeline/texture descriptors; pinning to a
+# stable major keeps the backend replaceable and the API churn bounded.
+wgpu = "24"
+bytemuck = { version = "1", features = ["derive"] }
+pollster = "0.4"
+fontdue = "0.9"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+
+[lints.clippy]
+all = "warn"

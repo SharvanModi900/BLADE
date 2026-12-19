@@ -182,6 +182,8 @@
 //! | One write's reach is bounded, and an over-wide closure is reported instead of skipped | `UAR060` | `the_dependency_band_reports_only_dependency_truth` | `tests/dependency.rs` |
 //! | A panic inside the runtime fails one call rather than the process | `UAR020` | `a_panicking_store_fails_one_call_instead_of_the_process` | `tests/execution.rs` |
 //! | Two writers on one log are detected, and the loser learns it lost | `UAR050`, `UAR051` | `two_uncoordinated_writers_are_detected_rather_than_interleaved`, `every_reserved_transaction_code_fires_from_a_decision_and_no_other_engine_reports_it` | `tests/memory.rs`, `tests/transaction.rs` |
+//! | **One directory has one writer, this process included, and a reader never waits for one** | `UAR047` for an admission carried from another directory; waiting for the slot is never a refusal | `one_directory_has_one_writer_slot_whatever_handle_arrived_at_it`, `a_second_handles_append_waits_for_the_held_slot_instead_of_interleaving`, `a_reader_beside_a_writing_thread_believes_whole_frames_and_changes_nothing`, `two_directories_have_two_queues_and_neither_waits_for_the_other` | `tests/memory.rs` |
+//! | A property the definition declared unique has one holder, across the whole working graph | `UAR056`, with `UAR308` refusing a unique relationship attribute at compile time | `two_independently_opened_handles_claiming_one_unique_value_leave_one_holder`, `two_handles_racing_for_one_unique_value_are_serialised_by_the_slot`, `a_clash_names_the_two_holders_in_identity_order`, `the_three_uniqueness_refusals_say_which_rule_was_broken` | `tests/transaction.rs`, `src/memory/schema.rs`, `tests/compile.rs` |
 //! | A request the log answered is answered again, and one key cannot mean two calls | `UAR055` | `a_keyed_request_is_written_once_and_answered_from_the_log_after`, `one_key_handed_two_requests_is_refused_before_anything_runs` | `tests/cli.rs` |
 //! | A store that cannot be believed is reported and never rewritten | `UAR030`–`UAR045`, with the report's own `nothing was repaired` | `a_store_from_another_application_is_refused_by_both_commands`, `every_reserved_memory_code_fires_from_a_store_operation` | `tests/cli.rs`, `tests/memory.rs` |
 //! | A directory is decided before a single record is interpreted, in one word | `UAR034`, `UAR035`, `UAR080`–`UAR083` | `one_directory_gets_one_word_from_the_three_commands_that_touch_it`, `a_verdict_refuses_before_a_record_is_interpreted`, `the_lifecycle_band_fires_only_from_lifecycles_own_decision` | `tests/lifecycle.rs` |
@@ -199,9 +201,25 @@
 //! `erase` is the only deletion in this build. `--confirm` is not a capability — a definition that could
 //! authorize the destruction of its own store would make the compiler the only thing checking it.
 //!
-//! One gap stays open, and naming it is part of the audit rather than a hedge. Two writers are *detected* after
-//! the fact, by the version each believed, and not prevented: there is no lock, so the loser's work is lost even
-//! though its write set never reaches the file. Everything else this milestone set out to build is reached from a
+//! The gap that used to sit here is closed. Two writers used to be *detected* after the fact, by the version each
+//! believed, and not prevented; now [`Store::create`](crate::memory::Store::create) and
+//! [`Store::open`](crate::memory::Store::open) hold an operating-system claim on the directory for their whole
+//! lifetime ([`memory::lock`]), so the second process is refused
+//! [`UAR047`](crate::diagnostic::code::MEM_STORE_LOCKED) before its write set exists, and the losing work is never
+//! started. What remains after-the-fact is the version chain, and it now has a different job: it catches the writers
+//! a sharing mode cannot see — a person editing `state.uamj`, a build that opens the journal without asking here,
+//! a network share whose server decides sharing.
+//!
+//! Two handles in *this* process are the case a claim cannot decide, because a [`Store`](crate::memory::Store) is
+//! `Clone` and a second exclusive claim on one directory is counted rather than refused. Each directory therefore
+//! carries one writer slot ([`memory::lock`]), and a commit holds it across its whole decision — the probe, the
+//! verdict, the uniqueness scan over the working graph and the append including its `sync_all` — so a second writer
+//! waits for the first to finish and is then refused by the log rather than interleaving with it. A held admission
+//! also cannot be detached from the directory's coordinator, since it keeps the registry entry alive. Readers ask
+//! for no slot at all: a journal is believed a whole frame at a time, so a read landing beside an append sees
+//! either that frame or a torn tail it reports and leaves standing rather than repairing.
+//!
+//! Everything else this milestone set out to build is reached from a
 //! command that needs it — including [`lifecycle::shutdown::shutdown`], which since 8G ends a press's session and
 //! prints the `closed` line rather than being a module with tests and no caller.
 //!

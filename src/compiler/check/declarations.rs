@@ -51,7 +51,22 @@ impl Checker<'_> {
         }
         let name = property.name.to_string();
         self.ground_references(&property.type_, owner, &name, field);
-        if property.unique && !property.type_.is_uniquifiable() {
+        // Uniqueness is only enforced for unit properties, so the two other unique refusals would be
+        // reporting on a rule the runtime does not have. A relationship attribute is a cell on an edge, and
+        // an edge has no identity of its own: unlinking releases the value as a side effect, so the rule
+        // would have to be re-proved on every link rewrite for a promise no declaration can keep.
+        let attribute = property.unique && matches!(scope, Scope::Relation { .. });
+        if attribute {
+            self.error(
+                code::PROPERTY_UNIQUE_UNSUPPORTED,
+                field.clone(),
+                format!(
+                    "'{owner}.{name}' is a relationship attribute declared unique; uniqueness is enforced \
+                     for unit properties, and an edge has no identity whose erasure would release the value"
+                ),
+            );
+        }
+        if !attribute && property.unique && !property.type_.is_uniquifiable() {
             self.error(
                 code::PROPERTY_UNIQUE_UNSUPPORTED,
                 field.clone(),
@@ -61,7 +76,7 @@ impl Checker<'_> {
                 ),
             );
         }
-        if property.unique && property.is_derived() {
+        if !attribute && property.unique && property.is_derived() {
             self.error(
                 code::PROPERTY_UNIQUE_UNSUPPORTED,
                 field.clone(),

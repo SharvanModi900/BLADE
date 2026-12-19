@@ -17,6 +17,7 @@ milestone 8/8: identity, types, IR, parser, semantic validation, an optimizing c
 | **Dependencies** | two: `serde`, `serde_json`. No async runtime, no codegen, no build scripts |
 | **Toolchain** | Rust 2024 edition, `rust-version = 1.85`, stable only |
 | **Layout** | one directory per subsystem, one file per concern — the directories *are* the architecture |
+| **Specification** | [`docs/UAR_MASTER_PLAN.md`](docs/UAR_MASTER_PLAN.md) is authoritative — [where it came from](docs/UAR_MASTER_PLAN_PROVENANCE.md) |
 
 **Contents**
 
@@ -316,7 +317,7 @@ effect is a lie about what ran.**
 |---|---|---|
 | `0` | accepted | the call ran and the engines said yes (or a report found nothing wrong) |
 | `1` | rejected | the command line was fine; **the application or the store refused** — `UAR012`, `UAR013`, `UAR018`, `UAR050`, a failed `--diff`, a losing writer |
-| `2` | cannot run | a mistake in the invocation — missing file, unknown operation, an option that command cannot carry |
+| `2` | cannot run | a mistake in the invocation — missing file, unknown operation, an option that command cannot carry — or a `--state` directory that cannot be brought up under this definition (`UAR034`, `UAR047`) |
 
 The line between 1 and 2 is a design claim: a lost write race is the engine refusing (1), not the command line
 being wrong (2). Diagnostics go to stderr; stdout carries only the requested data or verdict. `--json` is the
@@ -508,14 +509,31 @@ way for all five.
 |---|---|
 | `state.uamj` | the journal: append-only frames of records (`Create`, `Set`, `Unset`, `Link`, `Unlink`, `Erase`, `Executed`, `Upgraded`), each frame naming the version it read from and the one it produced |
 | `snapshot-<version:010>.uam` | a recovery point. `uar ui --press` writes one when it closes; `uar memory --keep <n>` prunes to a floor of two |
+| `state.uaml` | the claim. An empty file whose *open handle* is the lock: held for as long as a process is inside the directory, released by the operating system when that process ends for any reason. It is never read for information |
 
 Guarantees that are tested, not asserted:
 
 - **A transaction is all of it or none of it.** A refused call leaves the log byte-identical — several tests
   assert exactly that by comparing the file before and after.
+- **One process per directory, by the operating system.** `Store::create` and `Store::open` hold a Windows
+  sharing-mode claim (`share_mode(0)`) on `state.uaml` for their whole lifetime, so a second writer — a second
+  window, a script, a shell-history retry — is refused with `UAR047` *before* a byte is interpreted. A reporting
+  command (`uar memory`, a `uar ui` paint) takes a read-only claim that shares reading: readers coexist, and none
+  of them lets a writer in. The kernel closes the handle on a panic or a kill, so there is no stale lock file to
+  delete and nothing to repair.
 - **One writer wins.** A commit whose believed version the log no longer acknowledges is refused
   (`UAR050`/`UAR051`) *before* a byte is appended, and the report tells you whether asking again can help
   (`memory.written.retry`).
+- **One writer per directory, this process included.** A claim cannot order two handles inside one process, so each
+  directory carries a writer slot: a transaction holds it across its probe, its verdict, the uniqueness scan and its
+  append including `sync_all`, so a second writer waits and is then refused by the log rather than interleaving
+  with it. Readers never take the slot — a journal is believed a whole frame at a time, so a read landing beside an
+  append reports a torn tail and leaves those bytes standing for the writer that owns them.
+- **A unique property has one holder.** A value of a property the definition declared `unique` is checked against
+  the whole working graph while the slot is held, so a second live instance claiming it is refused with `UAR056`
+  and its write set costs nothing. Erasing the holder releases the value, an absent optional value never collides,
+  and a unique *relationship attribute* is refused at compile time instead (`UAR308`), because an edge has no
+  identity whose erasure would release the value.
 - **A torn tail costs one transaction.** A kill mid-append loses the last frame and nothing else.
 - **`--key` makes a retry a read.** The second call does not activate: no version, no frame, the stored answer
   is printed.
@@ -549,8 +567,8 @@ usually a hint. Bands have exactly one owner:
 | `UAR800`–`802` | dependency (static) | cycle, depth, ungrounded source |
 | `UAR900`–`902` | image | undeclared read, step limit, unresolved reference |
 | `UAR000`–`029` | execution | stale image, step/depth/row limits, missing argument (`010`), argument type (`011`), capability denied (`012`), guard failed (`013`), effect denied (`017`), constraint violated (`018`), panic (`020`) |
-| `UAR030`–`049` | memory | unreadable, format unsupported, scheme mismatch, app mismatch (`034`), version mismatch (`035`), record corrupt, field undeclared, derived stored, identity reused, edge dangling, digest mismatch, index diverged, record too large, logic changed (`046`, the definition-fingerprint warning) |
-| `UAR050`–`059` | transaction | version conflict, log spliced, not open, log short, undo incomplete, idempotency conflict (`055`) |
+| `UAR030`–`049` | memory | unreadable, format unsupported, scheme mismatch, app mismatch (`034`), version mismatch (`035`), record corrupt, field undeclared, derived stored, identity reused, edge dangling, digest mismatch, index diverged, record too large, logic changed (`046`, the definition-fingerprint warning), store claimed by another process (`047`), write through a read-only handle (`048`) |
+| `UAR050`–`059` | transaction | version conflict, log spliced, not open, log short, undo incomplete, idempotency conflict (`055`), unique value already held (`056`) |
 | `UAR060`–`069` | dependency (runtime) | impact limit (`060`), order disagrees, answer stale/diverged/uncommitted |
 | `UAR070`–`079` | experience | frame too wide (`070`), select stale (`071`) |
 | `UAR080`–`083` | lifecycle | format unmigratable, alias ambiguous, rename unsupported, migration incomplete |
@@ -584,7 +602,9 @@ the code that states it and the test that fires it.
 | `UAR034` from `erase` | your `--confirm` names a different application than the header does. This is the safety working |
 | `UAR035 MEM_VERSION_MISMATCH` | the store is at a schema this build does not match. If it is a rename, declare a `migrations` step (§5.6) |
 | `UAR046 MEM_LOGIC_CHANGED` | a warning: the store's definition fingerprint moved. Same declarations, different logic |
+| `UAR047` "another process holds the store open" | something is inside that directory right now. Finish or close it and ask again — the claim is released by the operating system when that process ends, so there is nothing to delete. If you are sure nothing is running, look for a second window, a scheduled job, or an editor holding `state.uaml` |
 | `UAR050` / `UAR051` | you lost a write race (or the log was spliced). `memory.written.retry` tells you whether asking again can help |
+| `UAR056` | two live instances would hold one value of a property the definition declared unique. The refusal names the property, the value and both instances; use another value, or erase the row that already has it |
 | `UAR080` | that directory was written by another storage format; there is nothing to migrate across |
 | exit `2` with "belong to `uar run`" | you passed a run-only flag to a reporting command. Deliberate (§4) |
 | `no frame` beside a press | the write committed and is durable, and layout then failed. The store did change — read the press block |
@@ -680,7 +700,8 @@ lifecycle::expect(&ir) → lifecycle::startup(&ir, path, Opening::ACT) → Opene
 The tests are the reference implementation for every embedding shape, and they are written as sentences:
 [`tests/cli.rs`](tests/cli.rs) drives the binary, [`tests/lifecycle.rs`](tests/lifecycle.rs) the
 startup/migration/shutdown path, [`tests/experience.rs`](tests/experience.rs) frames and presses,
-[`tests/transaction.rs`](tests/transaction.rs) torn tails and two writers. When you want to know "what is this API
+[`tests/transaction.rs`](tests/transaction.rs) torn tails and two writers, [`tests/lock.rs`](tests/lock.rs) two
+real processes claiming one store — one killed, one aborting, one leaving politely. When you want to know "what is this API
 actually for?", grep the test name and read the comment above the call.
 
 ---
@@ -691,8 +712,26 @@ actually for?", grep the test name and read the comment above the call.
   is `Rebuilt` by design, so nothing in `experience/` has an encoder.
 - **No server.** UAR is a runtime and a CLI. If you want HTTP, you write a thin binary over these engines;
   nothing here will decide your transport for you.
-- **No locks.** Two processes writing one directory are *detected* after the fact (`UAR050`/`UAR051`) and one
-  loses. Preventing it (advisory locks, a single-owner daemon) is **the one open gap** `src/lib.rs` names.
+- **One claim per directory, and no lock manager.** A store is claimed by holding `state.uaml` open with a
+  Windows sharing mode, which is the whole of the mechanism: no daemon, no polling, no second process to
+  arbitrate, and no stale file to delete after a crash. What it does *not* cover is a person editing
+  `state.uamj` directly, a build that opens the journal without asking, and a network share whose server decides
+  sharing — advisory locks bind processes that follow the protocol. Those cases are still caught after the fact
+  by the journal's version chain (`UAR050`/`UAR051`). Off Windows there is no sharing mode to ask for, so the
+  claim falls back to the atomic creation of the same file: it keeps two cooperating processes out of one
+  directory, and it cannot tell a dead owner from a live one. That refusal says so and names the file to remove
+  rather than stealing it, and it is the one place this build leaves a file for a person to judge.
+- **One writer slot per directory, and nothing inside a slot takes another.** A claim orders processes, not two
+  `Store` handles inside this one, so each directory also carries a slot: a commit holds it from before its probe
+  until after its frame is on disk and `sync_all` has returned, which is what makes "one writer wins" true here
+  instead of merely detectable. A reporting handle never asks for it — a tail caught mid-append is reported and
+  left standing, never repaired by a caller that came to look — and one directory's slot is never another's, so a
+  busy store cannot stall an unrelated one. `Mutex` is not reentrant, which is why the newer state a conflict reads
+  back as a witness is opened through the shared door: no nested acquisition exists to deadlock on.
+- **Uniqueness is decided at the commit, not on every cell write.** While the slot is held the scan walks the live
+  cells of every property the definition declared unique, so the cost is a pass over those cells per writing
+  transaction rather than an index maintained on every write. That is the price of refusing a duplicate a
+  transaction created inside its own write set, which no per-instruction check could see.
 - **No history destruction.** The journal is append-only; `erase` removes a whole store and `--keep` prunes
   checkpoints to a floor of two. There is no truncate.
 - **One migration step per run**, and no chain of storage formats to walk.

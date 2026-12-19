@@ -885,6 +885,23 @@ fn cases() -> Vec<Case> {
             );
         },
     ));
+    all.push(case(
+        code::PROPERTY_UNIQUE_UNSUPPORTED,
+        "uniqueness declared on a relationship attribute",
+        |d| {
+            push(
+                d,
+                "units",
+                json!({ "name": "other", "properties": [property("int")] }),
+            );
+            set(
+                d,
+                "relations",
+                json!([{ "name": "owns", "from": "thing", "to": "other", "cardinality": "1:n",
+                     "attributes": [{ "name": "rank", "type": "int", "unique": true }] }]),
+            );
+        },
+    ));
 
     // ------------------------------------------------------ constraints
     all.push(case(
@@ -1531,6 +1548,67 @@ fn every_reserved_code_is_triggered_or_explained() {
         missing, expected,
         "the reachable-diagnostic set changed: {missing:?}"
     );
+}
+
+#[test]
+fn the_three_uniqueness_refusals_say_which_rule_was_broken() {
+    // All three report `UAR308`, so the code cannot tell an author what to change — and the relationship case is
+    // the one most likely to be met first, because declaring a unique edge attribute reads as a reasonable thing
+    // to want. Each sentence has to name its own cause.
+    let mut attribute = base();
+    push(
+        &mut attribute,
+        "units",
+        json!({ "name": "other", "properties": [property("int")] }),
+    );
+    set(
+        &mut attribute,
+        "relations",
+        json!([{ "name": "owns", "from": "thing", "to": "other", "cardinality": "1:n",
+             "attributes": [{ "name": "rank", "type": "int", "unique": true }] }]),
+    );
+    let said = uniqueness_said(&attribute);
+    assert!(said.contains("owns.rank"), "{said}");
+    assert!(said.contains("relationship attribute"), "{said}");
+    assert!(said.contains("edge"), "{said}");
+
+    let mut unindexable = base();
+    set(
+        &mut unindexable,
+        "units.0.properties.2",
+        json!({ "name": "flag", "type": "bool", "unique": true }),
+    );
+    let said = uniqueness_said(&unindexable);
+    assert!(said.contains("no index is defined"), "{said}");
+    assert!(
+        !said.contains("relationship attribute"),
+        "a bool on a unit is not being refused for being an edge: {said}"
+    );
+
+    let mut derived = base();
+    set(
+        &mut derived,
+        "units.0.properties.2",
+        json!({ "name": "twice", "type": "int", "derived": "count + 1", "unique": true }),
+    );
+    let said = uniqueness_said(&derived);
+    assert!(said.contains("derived"), "{said}");
+    assert!(
+        !said.contains("no index is defined"),
+        "an int is indexable; what is refused is the derivation: {said}"
+    );
+}
+
+/// The one `UAR308` a document earns, as a sentence.
+fn uniqueness_said(doc: &Value) -> String {
+    let (_, diagnostics) = lower(doc);
+    let mut said: Vec<&str> = diagnostics
+        .iter()
+        .filter(|d| d.code == code::PROPERTY_UNIQUE_UNSUPPORTED)
+        .map(|d| d.message.as_str())
+        .collect();
+    assert_eq!(said.len(), 1, "expected exactly one uniqueness refusal");
+    said.pop().expect("one").to_string()
 }
 
 /// Rules the surface format can spell but no document can reach alone.

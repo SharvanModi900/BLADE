@@ -106,6 +106,7 @@
 //! | [`snapshot`] | whole-state checkpoints, and choosing the newest one that can be believed |
 //! | [`index`] | the derived answers that are rebuilt on open and never written, and the key ledger rebuilt from the log |
 //! | [`schema`] | what the definition authorises a state to hold, and the three refusals that need it |
+//! | [`lock`] | the operating system's claim on a store directory, so two processes cannot be inside one state |
 //! | [`store`] | the durable [`Host`]: stage, commit, abort, recover, audit, cache |
 //!
 //! [`LiveState`]: crate::execution::LiveState
@@ -118,6 +119,7 @@ pub mod error;
 pub mod graph;
 pub mod index;
 pub mod journal;
+pub mod lock;
 pub mod record;
 pub mod region;
 pub mod schema;
@@ -127,11 +129,12 @@ pub mod store;
 pub use codec::{Reader, Writer, crc32, fingerprint, read_value, write_value};
 pub use error::{Error, Integrity, Kind};
 pub use graph::Graph;
-pub use index::{Answer, Indexes, Keys};
+pub use index::{Answer, Clash, Indexes, Keys};
 pub use journal::{Frame, Journal, MAX_FRAME, Replay};
+pub use lock::{Access, Admission, LOCK_FILE, Lock, Slot};
 pub use record::{Binding, Executed, Record, Scope};
 pub use region::{Authority, Durability, Region};
-pub use schema::{Declared, Schema};
+pub use schema::{Declared, DeclaredRelation, Schema};
 pub use snapshot::{Checkpoint, Selection, Snapshot};
 pub use store::{
     Audit, Commit, JOURNAL_FILE, KEEP_CHECKPOINTS, Recovery, STORE_FORMAT, Store, StoreHeader,

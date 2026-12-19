@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use uar::definition::ir::app_path;
 use uar::execution::{Host, Runtime};
 use uar::identity::fingerprint;
-use uar::memory::{Store, StoreHeader};
+use uar::memory::{LOCK_FILE, Store, StoreHeader};
 use uar::value::Value as Literal;
 
 struct Run {
@@ -1363,6 +1363,33 @@ impl Stock {
         names.sort();
         names
     }
+
+    /// The directory's entries apart from the claim. See [`state_of`].
+    fn state(&self) -> Vec<String> {
+        state_of(&self.dir)
+    }
+}
+
+/// The names a directory holds, sorted, without a store's claim file.
+///
+/// Whether `state.uaml` survives the process that released it is the platform's choice: a Windows claim is a
+/// handle, so closing it leaves the file as a fixture, while the fallback's claim is the file and releasing
+/// removes it. Either way the file holds no state, so an assertion about what a command *wrote* filters it out —
+/// and `tests/lock.rs` is where the claim's own presence and absence are asserted.
+fn state_of(dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .expect("the directory is readable")
+        .map(|entry| {
+            entry
+                .expect("one readable entry")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .filter(|name| name != LOCK_FILE)
+        .collect();
+    names.sort();
+    names
 }
 
 impl Drop for Stock {
@@ -1479,6 +1506,10 @@ fn a_store_written_by_one_process_is_read_by_the_next_two() {
     let honest = stock.bytes();
     assert_eq!(store.version(), 1);
     let dir = stock.text();
+    // The writer goes before the readers come, because the test's name is a promise about processes: the claim
+    // lives as long as this handle does, so a `store` still open here would have the next two refused `UAR047`
+    // instead of handed the state. Being refused while held is what `tests/lock.rs` exists to prove.
+    drop(store);
 
     let first = read(&dir);
     assert_eq!(first.code, ACCEPTED, "stderr said {}", first.err);
@@ -1542,11 +1573,17 @@ fn a_store_written_by_one_process_is_read_by_the_next_two() {
         honest,
         "reading a store must not write to it"
     );
+    // Reopened rather than remembered: the claim was released by the drop above, so this is the next process
+    // asking the file what it holds, which is the only answer that could have changed.
+    let settled = Store::open_shared(stock.path(), &header(&rt))
+        .expect("a store the writer left behind opens for the reader that follows");
     assert_eq!(
-        store.commits(),
+        settled.commits(),
         1,
         "and the log gained nothing while they read"
     );
+    // And it leaves, because the run below is the third cold process rather than a second handle on this one.
+    drop(settled);
 
     let said = Run::of(&[
         "run",
@@ -1587,12 +1624,18 @@ fn a_committed_transaction_is_the_next_process_present() {
     // new one finds the change rather than the old value.
     let rt = runtime();
     let stock = Stock::new("restart");
-    let mut store = stocked(&rt, &stock);
+    let store = stocked(&rt, &stock);
+    // The order the comment describes, now enforced by the kernel rather than by intention: the state is made,
+    // the process holding it ends, and only then does a new one find the change.
+    drop(store);
     let before = read(&stock.text()).document();
     assert_eq!(answers(&before, 3), ["7", "1"]);
 
-    // The second transaction: the mug's stock moves, and only the mug's.
+    // The second transaction, by a process that found the store rather than made it: the mug's stock moves,
+    // and only the mug's.
     let product = rt.unit("product").expect("shop declares a product unit");
+    let mut store = Store::open(stock.path(), &header(&rt))
+        .expect("releasing the claim lets the next writer in");
     let rows = store.members(product);
     let mug = rows.first().expect("the shelf holds two products");
     store.write(
@@ -1606,6 +1649,7 @@ fn a_committed_transaction_is_the_next_process_present() {
         "a commit takes the version the log gives it"
     );
     assert_eq!(store.abort(), 0, "and nothing is left staged behind it");
+    drop(store);
 
     let after = read(&stock.text()).document();
     assert_eq!(after["memory"]["version"], 2);
@@ -1709,10 +1753,10 @@ fn a_run_initializes_a_store_that_a_second_process_then_recovers() {
         "the run initialized a journal where there was no directory"
     );
     assert_eq!(
-        std::fs::read_dir(&dir).expect("made").count(),
-        1,
-        "and exactly one file: {:?}",
-        stock.files()
+        state_of(&dir),
+        ["state.uamj"],
+        "and exactly one state file: {:?}",
+        std::fs::read_dir(&dir).expect("made").count()
     );
 
     // A second cold process finds the journal, and `uar memory` is willing to certify an empty store.
@@ -1829,6 +1873,9 @@ fn a_torn_tail_costs_one_transaction_across_a_restart() {
         Literal::Int(20),
     );
     store.commit().expect("a second transaction");
+    // The torn file is examined by processes that come after this one, so this one's claim has to be gone
+    // before they ask — otherwise the recovery being tested never gets to start.
+    drop(store);
     let bytes = stock.bytes();
     // Cut through the last frame's checksum, which is what a write that stopped mid-frame leaves.
     stock.set_bytes(&bytes[..bytes.len() - 6]);
@@ -1864,6 +1911,81 @@ fn a_torn_tail_costs_one_transaction_across_a_restart() {
         second["state"], first["state"],
         "the repair changed what the next process sees"
     );
+}
+
+#[test]
+fn a_report_about_a_torn_tail_reads_the_bytes_and_leaves_them() {
+    // The curious process must not be able to destroy what it came to describe. `uar memory` touches the journal
+    // twice — the shared open that recovers the store, and the offline replay that tests the checkpoint's claim
+    // against the whole log — and both are allowed to *find* an unfinished transaction and neither is allowed to
+    // settle it. A writer is, which is the second half of the test: the same bytes, decided over by the open that
+    // holds the store exclusively.
+    let rt = runtime();
+    let stock = Stock::new("torn_reporting");
+    let mut store = stocked(&rt, &stock);
+    let product = rt.unit("product").expect("shop declares a product unit");
+    let mug = store.members(product)[0];
+    store.write(
+        mug,
+        rt.field("product.stock").expect("stock is declared"),
+        Literal::Int(20),
+    );
+    store.commit().expect("a second transaction");
+    drop(store);
+    let honest = stock.bytes();
+    // Cut through the last frame's checksum, which is what a write that stopped mid-frame leaves.
+    stock.set_bytes(&honest[..honest.len() - 6]);
+    let damaged = stock.bytes();
+    let dir = stock.text();
+
+    let report = Run::of(&["memory", &shop(), "--state", &dir, "--json"]).document();
+    let said = report["recovery"]["torn"]
+        .as_str()
+        .expect("a report that found the tail has to say so");
+    assert!(said.contains("remains of a transaction"), "{said}");
+    assert!(
+        said.contains("left in place"),
+        "a report has to say it left the tail standing, since shortening a history is not a report's to do: {said}"
+    );
+    assert_eq!(stock.bytes(), damaged, "no byte of it moved");
+
+    // Twice, because a repair that happened on the way through would show as a different answer rather than as a
+    // changed file.
+    let again = Run::of(&["memory", &shop(), "--state", &dir, "--json"]).document();
+    assert_eq!(again["recovery"]["torn"], report["recovery"]["torn"]);
+    assert_eq!(stock.bytes(), damaged, "and still nothing was written");
+
+    // The writer's opening is the one that may decide over the tail, and it says so without the reader's clause.
+    let opened = read(&dir).document();
+    assert_eq!(
+        opened["memory"]["version"], 1,
+        "the unfinished commit still takes no version"
+    );
+    let settled = opened["memory"]["recovered"]["torn"]
+        .as_str()
+        .expect("the writer reports the tail it is settling");
+    assert!(settled.contains("remains of a transaction"), "{settled}");
+    assert!(
+        !settled.contains("left in place"),
+        "an exclusive opening settled the tail it reported: {settled}"
+    );
+    let repaired = stock.bytes();
+    assert!(
+        damaged.starts_with(&repaired) && repaired.len() < damaged.len(),
+        "the writer's repair is a truncation of the tail and nothing else: {} byte(s) became {}",
+        damaged.len(),
+        repaired.len()
+    );
+
+    // The reporter, back for a third time, has nothing left to say — which is the proof that the earlier reports
+    // were about the file and not about their own memory of it.
+    let after = Run::of(&["memory", &shop(), "--state", &dir, "--json"]).document();
+    assert_eq!(
+        after["recovery"]["torn"],
+        Value::Null,
+        "one accident, decided over once"
+    );
+    assert_eq!(stock.bytes(), repaired);
 }
 
 #[test]
@@ -4072,7 +4194,7 @@ fn a_store_yields_only_to_a_confirmation_naming_its_own_application() {
         "a refused erase left no byte different"
     );
     assert_eq!(
-        stock.files(),
+        stock.state(),
         ["notes.txt", "state.uamj"],
         "{:?}",
         stock.files()

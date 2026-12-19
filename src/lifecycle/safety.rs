@@ -53,7 +53,7 @@ use crate::definition::ir::app_path;
 use crate::diagnostic::Loc;
 use crate::identity::{AppVersion, SymbolId, fingerprint};
 use crate::lifecycle::error::Failure;
-use crate::memory::{Error, Journal, KEEP_CHECKPOINTS, Snapshot, Store};
+use crate::memory::{Access, Error, Journal, KEEP_CHECKPOINTS, Lock, Snapshot, Store, StoreHeader};
 
 /// What a person typed into `--confirm`, and what the directory answered.
 ///
@@ -122,45 +122,105 @@ impl Erased {
     }
 }
 
-/// Destroy a store: its journal and its checkpoints, and nothing else in the directory.
+/// Destroy a store: its journal, its checkpoints and its claim, and nothing else in the directory.
 ///
-/// Three promises, in this order:
+/// Five promises, in this order:
 ///
-/// * **The header is read before anything is deleted**, and its application identity must be the one
-///   `confirm` names. A confirmation that does not match is a refusal — exit `1`, files untouched — and not a
-///   warning, because the only mistake this path can make is the unrecoverable one.
-/// * **A directory that will not say what it is gets refused rather than deleted.** The header read goes through
+/// * **The application identity is proved before anything is deleted, and proved again while the directory is
+///   held.** The first proving is only a look, so a confirmation that does not match is a refusal — exit `1`,
+///   files untouched, no claim of ours taken — and not a warning, because the only mistake this path can make is
+///   the unrecoverable one. The second happens behind the exclusive claim, and nothing is deleted on the strength
+///   of an answer that could not be repeated with nobody else able to change it. Both go through
 ///   [`Journal::read_header`], so a torn first frame, a foreign magic number and a layout this build cannot read
-///   all stop the call. That is deliberate even though the damaged store is probably worthless: erase-by-typo is
+///   each stop the call. That is deliberate even though the damaged store is probably worthless: erase-by-typo is
 ///   a worse accident than a person having to remove a directory themselves, and the build that *can* read a
 ///   future layout is the one that should be deciding about its bytes.
-/// * **Only the store's own files go.** The journal named by [`Store::journal_path`] and the checkpoints named by
-///   [`Snapshot::find`] are removed; anything else sharing the directory is left alone, including a `.part` file
-///   from an interrupted checkpoint, which is not a checkpoint and is not this call's to judge.
+/// * **A directory with no journal is erased only if what remains still proves whose it was.** An interrupted
+///   erase leaves exactly that: the log gone, the checkpoints standing. Those files carry a digest over the store
+///   header, so [`Snapshot::head`] can say who owned them without believing anything else — which is what makes a
+///   half-destroyed directory finishable rather than stranded forever behind a refusal.
+/// * **Only the store's own files go.** The journal named by [`Store::journal_path`], the checkpoints named by
+///   [`Snapshot::find`] and the claim named by [`Lock::path`] are removed; anything else sharing the directory is
+///   left alone, including a `.part` file from an interrupted checkpoint, which is not a checkpoint and is not
+///   this call's to judge.
+/// * **Once the journal is gone, every remaining removal is attempted.** Stopping at the first refusal would
+///   strand a directory that is neither a store nor cleaned up, and would make the next erase pay for the files
+///   this one never tried. A partial destruction is therefore reported as one: each surviving file, with the
+///   reason it survived, and the fact that the store is already destroyed stated plainly.
+/// * **A store another process is holding is not erased at all.** The claim is taken after the first identity
+///   check, so a refusal adds no file of ours to the directory, and a process that is inside the store is refused
+///   there under [`UAR047`](crate::diagnostic::code::MEM_STORE_LOCKED) instead of having its state deleted
+///   mid-transaction.
+///
+/// The claim is released before its own file is removed, because a held handle is what a claim *is* and the
+/// operating system will not delete a file whose handle refuses deletion. Only Windows is then asked for the
+/// unlink: there the file is a fixture nobody is holding, while on the fallback the file *is* the claim and
+/// removing one after releasing would steal whatever claim a second process had just taken. That leaves an
+/// instant in which a second process may enter a directory being erased; it finds no journal, which is the
+/// refusal [`erase`] returns for an absent store, so the worst outcome of the window is a report that the erase
+/// had already made true.
 pub fn erase(dir: &Path, confirm: &str) -> Result<Erased, Failure> {
     let journal = Store::journal_path(dir);
-    if !journal.exists() {
+    let named = fingerprint(&app_path(confirm));
+    let Some(looked) = identity(dir).map_err(Failure::Store)? else {
         return Err(absent(
             dir,
-            "there is no journal file to read a store's identity from",
+            "there is no journal file to read a store's identity from, and no checkpoint whose bytes still \
+             hold together either",
         ));
-    }
-    let header = Journal::read_header(&journal)?;
+    };
     // The comparison is with the identity rather than a string, because the header stores a fingerprint and a
     // name would have to come from the definition this command deliberately does not require.
-    if header.app != fingerprint(&app_path(confirm)) {
+    if looked.app != named {
+        return Err(mismatch(dir, looked.app, confirm));
+    }
+    // Now that the directory has agreed what it is, take it. Nothing above this line needed a claim, and nothing
+    // below it may happen without one.
+    let claim = Lock::acquire(dir, Access::Exclusive).map_err(Failure::Store)?;
+    // The proof, asked again — and this is the one the deletion rests on. Whatever the directory turned out to be
+    // while it was unheld, it is that now, with no other process able to make it something else.
+    let Some(header) = identity(dir).map_err(Failure::Store)? else {
+        return Err(absent(
+            dir,
+            "the file that stated this store's identity went in the moment between looking and holding, so \
+             nothing here can be proved to be the application's",
+        ));
+    };
+    if header.app != named {
         return Err(mismatch(dir, header.app, confirm));
     }
-    let journal_bytes = fs::metadata(&journal)
-        .map(|meta| meta.len())
-        .map_err(|error| io(dir, &error))?;
+    let journal_bytes = if journal.exists() {
+        fs::metadata(&journal)
+            .map(|meta| meta.len())
+            .map_err(|error| io(dir, &error))?
+    } else {
+        // An interrupted erase's second half: the log is already gone, and this call owes the directory the
+        // checkpoints rather than a complaint about the file it cannot measure.
+        0
+    };
     let checkpoints = Snapshot::find(dir)?;
     // Log first: if the removal of the file that holds the facts fails, the checkpoints are still there to be
     // reported by `uar memory`, and the caller is left with a store rather than with half of one.
-    fs::remove_file(&journal).map_err(|error| io(dir, &error))?;
-    let removed = checkpoints.len();
+    if journal.exists() {
+        fs::remove_file(&journal).map_err(|error| io(dir, &error))?;
+    }
+    // Then all of the rest, whether or not the previous one went. `journal_bytes` and the identity above are
+    // already facts this report can never take back, so a refusal here is a report and not a rollback.
+    let mut removed = 0;
+    let mut survivors: Vec<(PathBuf, String)> = Vec::new();
     for path in checkpoints {
-        fs::remove_file(&path).map_err(|error| io(dir, &error))?;
+        match fs::remove_file(&path) {
+            Ok(()) => removed += 1,
+            Err(error) => survivors.push((path, error.to_string())),
+        }
+    }
+    // The claim goes last and forgives a failure: if another process took the directory in the instant after the
+    // release, its claim is its own business and this erase has already destroyed the store it was guarding.
+    drop(claim);
+    #[cfg(windows)]
+    fs::remove_file(Lock::path(dir)).ok();
+    if !survivors.is_empty() {
+        return Err(partial(dir, &survivors));
     }
     Ok(Erased {
         dir: dir.to_path_buf(),
@@ -169,6 +229,55 @@ pub fn erase(dir: &Path, confirm: &str) -> Result<Erased, Failure> {
         journal_bytes,
         checkpoints: removed,
     })
+}
+
+/// Whose directory this is, from whatever in it can still say.
+///
+/// The journal's own header frame is the answer while the journal is there, and it is asked through
+/// [`Journal::read_header`] so that damage is reported as the memory engine reports it. A missing journal is the
+/// one case a checkpoint may speak for — see [`Snapshot::head`] — and a file that will not parse is not a second
+/// chance at that: an unreadable log is a store that refuses to say what it is, which stops the call rather than
+/// routing around it. `Ok(None)` is a directory where nothing can be believed, which is a refusal and never a
+/// licence.
+fn identity(dir: &Path) -> Result<Option<StoreHeader>, Error> {
+    let journal = Store::journal_path(dir);
+    if journal.exists() {
+        return Ok(Some(Journal::read_header(&journal)?));
+    }
+    // Newest first, which is the file that most recently described this directory.
+    for path in Snapshot::find(dir)? {
+        if let Ok(head) = Snapshot::head(&path) {
+            return Ok(Some(head));
+        }
+    }
+    Ok(None)
+}
+
+/// An erase that destroyed the log and could not remove the rest of the store.
+///
+/// Reported under [`UAR031`](crate::diagnostic::code::MEM_UNWRITABLE) rather than as a success with a note: the
+/// caller asked for a directory to stop holding a store, and it still holds files. What is said plainly is the
+/// other half — the store *is* already destroyed, so this is not a refusal that can be retried by changing the
+/// confirmation.
+fn partial(dir: &Path, survivors: &[(PathBuf, String)]) -> Failure {
+    let listed = survivors
+        .iter()
+        .map(|(path, why)| format!("\n  '{}' — {why}", path.display()))
+        .collect::<Vec<_>>()
+        .join("");
+    Failure::Store(Error::new(
+        crate::memory::Kind::Unwritable,
+        Loc::field(["store", "erase"]),
+        "erase",
+        format!(
+            "'{}' has been partially destroyed: its journal is gone, so the store cannot be opened, but {} of \
+             its file(s) survived the removal. That is neither a store nor a cleaned-up directory — erase it \
+             again to retry these, and remove them by hand if the reason repeats:{}",
+            dir.display(),
+            survivors.len(),
+            listed,
+        ),
+    ))
 }
 
 fn io(dir: &Path, error: &std::io::Error) -> Failure {
@@ -391,9 +500,20 @@ mod tests {
             before,
             "a refused erase left no byte different"
         );
-        assert_eq!(names(&dir).len(), 4, "log plus three checkpoints");
+        // The claim's file is the only extra entry, and only where a claim is a handle rather than a file: on
+        // Windows releasing leaves the fixture behind, on the fallback releasing removes it.
+        let claimed = names(&dir)
+            .iter()
+            .any(|name| name == crate::memory::LOCK_FILE);
+        assert_eq!(claimed, cfg!(windows), "{:#?}", names(&dir));
+        assert_eq!(
+            names(&dir).len() - usize::from(claimed),
+            4,
+            "log plus three checkpoints, and a refused erase added nothing of ours"
+        );
         let untouched = Store::open(&dir, &header).expect("and it is still a store");
         assert_eq!(untouched.commits(), 3);
+        drop(untouched);
         fs::remove_dir_all(&dir).ok();
     }
 
@@ -413,6 +533,156 @@ mod tests {
         assert_eq!(error.code(), crate::diagnostic::code::MEM_UNREADABLE);
         assert_eq!(names(&dir), listing, "and nothing went");
         fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Put a directory where a checkpoint belongs: the one obstacle `fs::remove_file` refuses on every platform,
+    /// and the one a person can clear by hand afterwards.
+    fn a_directory_named_as_a_checkpoint(dir: &Path, version: u64) -> PathBuf {
+        let path = Snapshot::path(dir, version);
+        fs::remove_file(&path).expect("the checkpoint that was there can be moved aside");
+        fs::create_dir(&path).expect("a directory can wear its name");
+        fs::write(path.join("not-a-checkpoint"), b"still somebody else's")
+            .expect("and it is not empty");
+        path
+    }
+
+    #[test]
+    fn an_erase_that_stumbles_reports_every_survivor_and_says_the_store_is_already_gone() {
+        // The failure M-5 is about: the log went, a checkpoint would not, and an erase that stopped at the first
+        // refusal would leave a directory whose next erase could not even identify it.
+        let dir = shelf("half-destroyed");
+        let store = stocked(&dir, "shop", 2);
+        let header = store.header().clone();
+        drop(store);
+        let journal = Store::journal_path(&dir);
+        // Newest first in the order `Snapshot::find` returns, so the older checkpoint is behind the failure and
+        // its going is what proves every remaining removal was attempted.
+        let blocker = a_directory_named_as_a_checkpoint(&dir, 2);
+
+        let error = erase(&dir, "shop")
+            .expect_err("a store that could not be fully removed is not a success");
+        assert_eq!(error.code(), crate::diagnostic::code::MEM_UNWRITABLE);
+        let said = error.to_string();
+        assert!(said.contains("partially destroyed"), "{said}");
+        assert!(
+            said.contains(&Snapshot::file_name(2)),
+            "the report has to name what is still there: {said}"
+        );
+        assert!(
+            !journal.exists(),
+            "the journal went, which is the destruction"
+        );
+        assert!(
+            blocker.exists(),
+            "and the survivor is standing, which is the report"
+        );
+        assert!(
+            !Snapshot::path(&dir, 1).exists(),
+            "the file behind the failure was removed anyway: the loop did not stop at the first refusal"
+        );
+        assert!(
+            Store::open(&dir, &header).is_err(),
+            "and the directory is no longer a store, which is what the report is saying plainly"
+        );
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_directory_left_half_destroyed_is_finished_by_an_erase_that_believes_its_checkpoint() {
+        // The promise that makes a partial destruction survivable: the next erase can still prove whose directory
+        // it is from the bytes that remain, and needs no journal to do it.
+        let dir = shelf("finished-later");
+        let store = stocked(&dir, "shop", 3);
+        let header = store.header().clone();
+        drop(store);
+        let journal = Store::journal_path(&dir);
+        // The interrupted erase's aftermath, made without an erase so the fixtures stay honest: log gone, the
+        // newest checkpoint replaced by a directory, and two readable checkpoints behind it.
+        fs::remove_file(&journal).expect("the first half of an erase");
+        let blocker = a_directory_named_as_a_checkpoint(&dir, 3);
+        assert!(!journal.exists());
+
+        // The wrong name is still refused, from a surviving checkpoint's own bytes: the proof did not go with the
+        // journal, and so neither does the protection.
+        let error =
+            erase(&dir, "crm").expect_err("crm may not destroy a shop's remains on a hunch");
+        assert_eq!(error.code(), crate::diagnostic::code::MEM_APP_MISMATCH);
+        assert!(
+            error.to_string().contains(&format!("{:#018x}", header.app)),
+            "the refusal has to show what the surviving checkpoint states, not only what was typed: {error}"
+        );
+        assert!(
+            blocker.exists() && checkpoint_of(&dir, 1).exists(),
+            "{:#?}",
+            names(&dir)
+        );
+
+        // The retry: it identifies the directory from the checkpoint underneath the obstacle, clears everything
+        // it can reach, and says plainly that the obstacle is what it still owes.
+        let again = erase(&dir, "shop").expect_err("and one file still survives the retry");
+        assert_eq!(again.code(), crate::diagnostic::code::MEM_UNWRITABLE);
+        assert!(
+            !checkpoint_of(&dir, 1).exists() && !checkpoint_of(&dir, 2).exists(),
+            "{:#?} — the readable checkpoints went this time",
+            names(&dir)
+        );
+        assert!(blocker.exists(), "and only the obstacle is left to report");
+
+        // Cleared by hand, the last ask finishes: nothing of the store remains, and the refusal below is the
+        // honest answer that there is nothing left to destroy.
+        fs::remove_dir_all(&blocker).expect("the obstacle was always removable by a person");
+        let leftover = erase(&dir, "shop").expect_err("the store is gone, so the ask is refused");
+        assert_eq!(leftover.code(), crate::diagnostic::code::MEM_UNREADABLE);
+        assert!(
+            leftover.to_string().contains("no store to erase"),
+            "{leftover}"
+        );
+        assert_eq!(
+            names(&dir)
+                .iter()
+                .filter(|name| name.as_str() != crate::memory::LOCK_FILE)
+                .count(),
+            0,
+            "{:#?} — every store file this build owns went",
+            names(&dir)
+        );
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_directory_with_only_checkpoints_left_is_erased_by_a_name_one_of_them_proves() {
+        // The plain form of the same route, without an obstacle: an erase that lost its log first still finishes
+        // the job, and still refuses a name the remaining bytes do not support.
+        let dir = shelf("no-journal");
+        let store = stocked(&dir, "shop", 2);
+        let header = store.header().clone();
+        drop(store);
+        fs::remove_file(Store::journal_path(&dir)).expect("the log went first");
+        let before = names(&dir);
+
+        let error = erase(&dir, "crm").expect_err("a shop's checkpoint is not crm's to spend");
+        assert_eq!(error.code(), crate::diagnostic::code::MEM_APP_MISMATCH);
+        assert_eq!(
+            names(&dir),
+            before,
+            "and a refusal costs the remains nothing"
+        );
+
+        let erased = erase(&dir, "shop").expect("the shop's own name finishes what it started");
+        assert_eq!(erased.app, header.app);
+        assert_eq!(erased.journal_bytes, 0, "there was no log left to measure");
+        assert_eq!(erased.checkpoints, 2, "and both recovery points went");
+        assert_eq!(
+            names(&dir),
+            Vec::<String>::new(),
+            "the directory holds no store file, and no claim of ours"
+        );
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A checkpoint's path, for an assertion that wants to say which one it means.
+    fn checkpoint_of(dir: &Path, version: u64) -> PathBuf {
+        Snapshot::path(dir, version)
     }
 
     #[test]

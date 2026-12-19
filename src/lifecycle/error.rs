@@ -19,8 +19,12 @@
 //!
 //! A fifth is nobody's but the Transaction Engine's. A migration rides one [transaction](super::migrate), so the
 //! race the design exists to lose safely — another process carrying the same store first — is settled by the
-//! commit probe and arrives here as [`crate::transaction::Failure`] reporting `UAR050` or `UAR051`. It is carried
-//! by [`Failure::Transaction`] for the same reason `UAR034` is: the refusal is a decision about a write set, its
+//! commit probe and arrives here as [`crate::transaction::Failure`] reporting `UAR050` or `UAR051`. A second
+//! process now usually never reaches that race: the directory's claim ([`Lock`](crate::memory::Lock)) refuses it
+//! at open as `UAR047`, before either migration runs. The probe stays because it is what catches the writers a
+//! claim cannot see — one opening `state.uamj` directly, or one on a platform taking the fallback described in
+//! [`lock`](crate::memory::lock) — and because a lost race must still cost nothing. It is carried by
+//! [`Failure::Transaction`] for the same reason `UAR034` is: the refusal is a decision about a write set, its
 //! remedy is already correct, and lifecycle can add nothing to it but the fact that it was a migration that lost.
 //!
 //! [`Failure::Lifecycle`] therefore holds only what lifecycle decides by itself. There are four such decisions,

@@ -1,0 +1,18 @@
+[package]
+name = "dvr-window"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "DVR windowing: a winit-backed window, resize/HiDPI handling, translated input events and a handle usable for GPU surface creation."
+license = "MIT"
+publish = false
+
+# dvr-window owns the platform window only. It deliberately depends on no GPU crate: it hands out a
+# reference to its winit window, which dvr-render turns into a wgpu surface. Keeping winit here and wgpu
+# there means the painting layer can be replaced without dragging windowing, and vice versa.
+[dependencies]
+dvr-core = { path = "../dvr-core" }
+winit = "0.30"
+
+[lints.clippy]
+all = "warn"

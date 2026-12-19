@@ -89,12 +89,18 @@ pub struct PropertyIr {
     pub type_: Type,
     /// Absence is rejected on write unless a default exists.
     pub required: bool,
-    /// A uniqueness rule is a claim about the live state graph. The memory engine builds the structure
-    /// that claim needs — [`Indexes::holders`] maps a field's value to the instances holding it — and the
-    /// checker refuses a rule no index could ever back ([`PROPERTY_UNIQUE_UNSUPPORTED`]). What is not in
-    /// place yet is the write that consults it: enforcing the rule belongs to `MEM.STORE`, which no
-    /// compiler emits until an operation body can ask for one, and to the transaction engine that
-    /// validates a write set.
+    /// A uniqueness rule is a claim about the live state graph: at most one live instance may hold a given
+    /// value. The memory engine builds the structure the claim needs — [`Indexes::holders`] maps a field's value
+    /// to the instances holding it — the checker refuses a rule no index could ever back
+    /// ([`PROPERTY_UNIQUE_UNSUPPORTED`]), and the transaction engine enforces the rest: at commit it scans the
+    /// whole working graph with [`Indexes::clash`](crate::memory::Indexes::clash) and refuses the write set under
+    /// [`UAR056`](crate::diagnostic::code::TX_UNIQUE_CONFLICT) before a frame reaches the log. Enforcement is
+    /// therefore at the boundary where state becomes durable rather than at the instruction that wrote one cell,
+    /// because a duplicate needs two cells to exist and they can arrive in two different instructions.
+    ///
+    /// A relationship attribute may not carry this: an edge has no identity of its own, so unlinking would
+    /// release the value as a side effect and the rule would have to be re-proved on every link rewrite. The
+    /// checker refuses the declaration rather than letting a store hold a promise nothing keeps.
     ///
     /// [`Indexes::holders`]: crate::memory::Indexes::holders
     /// [`PROPERTY_UNIQUE_UNSUPPORTED`]: crate::diagnostic::code::PROPERTY_UNIQUE_UNSUPPORTED

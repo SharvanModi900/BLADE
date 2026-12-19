@@ -1,0 +1,15 @@
+[package]
+name = "dvr-core"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "DVR core: runtime configuration, geometry, colour and the shared error surface."
+license = "MIT"
+publish = false
+
+# dvr-core is deliberately dependency-free: geometry, colour and the error surface are the vocabulary
+# every other DVR crate speaks, so nothing may drag a heavyweight (GPU, windowing) into the base.
+[dependencies]
+
+[lints.clippy]
+all = "warn"

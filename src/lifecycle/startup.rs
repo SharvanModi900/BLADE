@@ -56,7 +56,7 @@ use crate::lifecycle::AliasTable;
 use crate::lifecycle::activation::{Activation, SnapshotPolicy};
 use crate::lifecycle::error::{Error, Failure, Kind};
 use crate::lifecycle::migrate;
-use crate::memory::{Journal, STORE_FORMAT, Schema, Store, StoreHeader, fingerprint};
+use crate::memory::{Access, Journal, STORE_FORMAT, Schema, Store, StoreHeader, fingerprint};
 
 /// What a store must claim about itself for this definition to touch it.
 ///
@@ -112,6 +112,21 @@ impl Opening {
         create: false,
         migrate: false,
     };
+
+    /// The claim this ask takes on the directory, which is the difference between two commands being able to run
+    /// at once and not.
+    ///
+    /// A caller that may initialize or carry is a caller that writes, and a write is what a claim exists to
+    /// serialize; one that does neither is reporting, and reports may be several at once. Derived from the two
+    /// flags rather than stored beside them because a third value nobody weighed would be a way for `create` and
+    /// the claim to disagree.
+    pub fn access(&self) -> Access {
+        if self.create || self.migrate {
+            Access::Exclusive
+        } else {
+            Access::Shared
+        }
+    }
 }
 
 /// What a directory turned out to be, once it was weighed against a definition.
@@ -306,9 +321,15 @@ impl Opened {
 /// across a declared step, [`Opening::READ`] refuses both. The verdict is reached from the header *before* the log
 /// is replayed, so a store belonging to another application is refused without interpreting a single record
 /// against identities the file has no business supplying.
+///
+/// The ask also decides the claim: an actor takes the store's exclusive claim, which refuses every other process,
+/// and a reporter takes the shared one, which coexists with other reporters and refuses only a writer. A directory
+/// another process is holding is therefore refused here as [`UAR047`](crate::diagnostic::code::MEM_STORE_LOCKED)
+/// and never read as a store whose header happens to still parse.
 pub fn startup(ir: &ApplicationIr, dir: &Path, ask: Opening) -> Result<Opened, Failure> {
     let expect = expect(ir);
     let schema = Schema::of(ir);
+    let access = ask.access();
     if !Store::journal_path(dir).exists() {
         // Nothing was there to contradict the definition, because nothing was there. What that is *worth* is the
         // caller's ask rather than a fact about the path.
@@ -320,7 +341,7 @@ pub fn startup(ir: &ApplicationIr, dir: &Path, ask: Opening) -> Result<Opened, F
         // A command that reports a state refuses an absent store, and the refusal is the Memory Engine's sentence
         // about a directory with no journal rather than one written here. A journal that appeared a moment
         // earlier opens, and `Store::open` has by then weighed the header this function would have weighed.
-        return opened_at(dir, &expect, &schema, Verdict::Current);
+        return opened_at(dir, &expect, &schema, Verdict::Current, access);
     }
     // The effective header: the created one with the version the log's own steps reached folded in. A verdict
     // about a version can only be weighed against that, and the fold is `memory`'s — scanning frames is reading a
@@ -331,7 +352,9 @@ pub fn startup(ir: &ApplicationIr, dir: &Path, ask: Opening) -> Result<Opened, F
         // bytes at the head of the file, and interpreting the records past them is the thing being refused.
         Verdict::Refused(failure) => Err(failure),
         Verdict::Migrate { from, to } => match AliasTable::walk(ir, from, to) {
-            Some(Ok(table)) => carried(ir, dir, &schema, &expect, from, to, &table),
+            Some(Ok(table)) => {
+                carried(ir, dir, &schema, &expect, &Step { from, to, table }, access)
+            }
             // The two arms below restate `classify`'s decision instead of making a new one. The table is walked
             // from the same borrowed definition and the same pair it was walked from a moment ago, so it cannot
             // come out differently; re-walking it here is the price of keeping `Verdict` a report rather than a
@@ -340,9 +363,9 @@ pub fn startup(ir: &ApplicationIr, dir: &Path, ask: Opening) -> Result<Opened, F
             // Nothing declared for the pair after all, which is settled exactly the way an undeclared version
             // always was: opening at the version the definition declares fails with the store's own `UAR035`, and
             // could only succeed against a store that needed no step at all.
-            None => opened_at(dir, &expect, &schema, Verdict::Current),
+            None => opened_at(dir, &expect, &schema, Verdict::Current, access),
         },
-        verdict => opened_at(dir, &expect, &schema, verdict),
+        verdict => opened_at(dir, &expect, &schema, verdict, access),
     }
 }
 
@@ -352,13 +375,29 @@ fn opened_at(
     expect: &StoreHeader,
     schema: &Schema,
     verdict: Verdict,
+    access: Access,
 ) -> Result<Opened, Failure> {
-    let store = Store::open(dir, expect)?;
+    // The one place the ask becomes a claim. Both calls replay the same log and check the same header; what
+    // differs is whether the handle that comes back is permitted to change the directory it read.
+    let store = match access {
+        Access::Exclusive => Store::open(dir, expect),
+        Access::Shared => Store::open_shared(dir, expect),
+    }?;
     // The directory replaying and the definition authorising it are separate questions, and a store is handed
     // over only once both have answered yes: a log that replays byte-perfectly under a schema that no longer
     // permits what the log stored is a state this application must not act on.
     store.check_against(schema).map_err(Failure::Store)?;
     Ok(Opened::new(store, schema.clone(), verdict, expect))
+}
+
+/// The declared step a `Migrate` verdict spends: the pair it walks, and the aliases that walk resolved.
+///
+/// One value rather than three arguments, because a step is never half-known — a pair without the table it
+/// resolved to is a version number and an intention, which is exactly what `classify` already refused to act on.
+struct Step {
+    from: AppVersion,
+    to: AppVersion,
+    table: AliasTable,
 }
 
 /// Spend a `Migrate` verdict: carry the store the one declared step, then read the answer back off the file.
@@ -371,16 +410,30 @@ fn carried(
     dir: &Path,
     schema: &Schema,
     expect: &StoreHeader,
-    from: AppVersion,
-    to: AppVersion,
-    table: &AliasTable,
+    step: &Step,
+    access: Access,
 ) -> Result<Opened, Failure> {
     // Opened as the version the log reached, because that is the version the store is at: asking for `expect`
-    // here would be a migration that begins by refusing the directory it was invited into.
-    let mut store = Store::open(dir, &expect.as_of(from))?;
-    migrate::carry(ir, &mut store, schema, table)?;
+    // here would be a migration that begins by refusing the directory it was invited into. And opened for
+    // writing, whatever the ask: a migration commits, so a shared claim would be refused by the store itself.
+    let mut store = Store::open(dir, &expect.as_of(step.from))?;
+    migrate::carry(ir, &mut store, schema, &step.table)?;
+    // The re-open happens *before* this handle goes, so the claim is held across the whole handover. The registry
+    // counts the second entry against the first and the same operating-system handle carries the directory, so
+    // there is no moment in which a stranger could claim it — and the re-open is still the one that has to
+    // believe the file rather than the handle it is dropping, which is why the migration is read back at all.
+    let reopened = opened_at(
+        dir,
+        expect,
+        schema,
+        Verdict::Migrate {
+            from: step.from,
+            to: step.to,
+        },
+        access,
+    )?;
     drop(store);
-    opened_at(dir, expect, schema, Verdict::Migrate { from, to })
+    Ok(reopened)
 }
 
 #[cfg(test)]

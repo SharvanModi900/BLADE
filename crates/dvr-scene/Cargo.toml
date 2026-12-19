@@ -1,0 +1,18 @@
+[package]
+name = "dvr-scene"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "DVR scene: the persistent, GPU-independent semantic tree of visual nodes (identity, hierarchy, visual state, mutation and change tracking, immutable snapshots)."
+license = "MIT"
+publish = false
+
+# dvr-scene is the semantic source of truth for what is on screen. It depends only on dvr-core's plain
+# geometry/colour vocabulary and deliberately NOT on wgpu or winit: the scene knows nothing about pipelines,
+# textures or surfaces. The GPU layer (dvr-render) consumes read-only snapshots this crate produces, so the
+# scene can be built, mutated, tested and reasoned about headless — the renderer is a downstream projection.
+[dependencies]
+dvr-core = { path = "../dvr-core" }
+
+[lints.clippy]
+all = "warn"

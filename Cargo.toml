@@ -1,3 +1,19 @@
+# One project: backend (execution), database (memory) and the native GPU frontend (DVR) live together.
+# The `uar` kernel below stays the root package, so its name, path, `[[bin]]`, `[lib]`, `[profile.*]`
+# and two-dependency rule are unchanged. `default-members = ["."]` keeps a bare `cargo build/test/
+# clippy/doc` at the root targeting only the kernel — the existing gate is identical and fast. The DVR
+# crates under `crates/` are added one per milestone stage and built on demand with `-p <crate>`.
+[workspace]
+resolver = "3"
+default-members = ["."]
+members = [
+    "crates/dvr-core",
+    "crates/dvr-scene",
+    "crates/dvr-window",
+    "crates/dvr-render",
+    "crates/first_window",
+]
+
 [package]
 name = "uar"
 version = "0.1.0"

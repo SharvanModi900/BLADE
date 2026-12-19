@@ -1,0 +1,2 @@
+DVR first_window: GPU surface up at (1125, 750), font = segoeui.ttf
+DVR first_window: on_draw entered
