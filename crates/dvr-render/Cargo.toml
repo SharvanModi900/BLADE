@@ -16,6 +16,10 @@ dvr-core = { path = "../dvr-core" }
 # snapshot/paint vocabulary; the scene never depends back on wgpu, so this edge is the only place the two
 # layers meet and the scene stays independently testable headless.
 dvr-scene = { path = "../dvr-scene" }
+# Milestone 6: the device side of the resource lifecycle. `dvr-resource` is wgpu-free and knows nothing about
+# textures; this crate is the only place its logical identities become device objects, so the edge points one way
+# and the CPU engine stays testable without a GPU.
+dvr-resource = { path = "../dvr-resource" }
 # wgpu 24 is the current mature, stable surface API. The 25/31 series is a fresh major redesign that moves
 # SurfaceError, makes get_current_texture infallible, and reshapes pipeline/texture descriptors; pinning to a
 # stable major keeps the backend replaceable and the API churn bounded.

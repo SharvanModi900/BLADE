@@ -374,15 +374,49 @@ name = "dvr-core"
 version = "0.1.0"
 
 [[package]]
+name = "dvr-input"
+version = "0.1.0"
+dependencies = [
+ "dvr-core",
+]
+
+[[package]]
+name = "dvr-interaction"
+version = "0.1.0"
+dependencies = [
+ "dvr-core",
+ "dvr-input",
+ "dvr-scene",
+]
+
+[[package]]
+name = "dvr-layout"
+version = "0.1.0"
+dependencies = [
+ "dvr-core",
+ "dvr-scene",
+]
+
+[[package]]
 name = "dvr-render"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
  "dvr-core",
+ "dvr-resource",
+ "dvr-scene",
  "fontdue",
  "image",
  "pollster",
  "wgpu",
+]
+
+[[package]]
+name = "dvr-resource"
+version = "0.1.0"
+dependencies = [
+ "dvr-core",
+ "image",
 ]
 
 [[package]]
@@ -397,6 +431,7 @@ name = "dvr-window"
 version = "0.1.0"
 dependencies = [
  "dvr-core",
+ "dvr-input",
  "winit",
 ]
 
@@ -436,7 +471,10 @@ name = "first_window"
 version = "0.1.0"
 dependencies = [
  "dvr-core",
+ "dvr-input",
+ "dvr-interaction",
  "dvr-render",
+ "dvr-scene",
  "dvr-window",
  "image",
 ]

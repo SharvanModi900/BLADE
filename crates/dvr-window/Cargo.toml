@@ -10,8 +10,12 @@ publish = false
 # dvr-window owns the platform window only. It deliberately depends on no GPU crate: it hands out a
 # reference to its winit window, which dvr-render turns into a wgpu surface. Keeping winit here and wgpu
 # there means the painting layer can be replaced without dragging windowing, and vice versa.
+#
+# It also adapts winit into `dvr-input`'s normalized, winit-free event vocabulary (Milestone 4), so the
+# interaction engine can be driven from a real window without ever naming a winit type itself.
 [dependencies]
 dvr-core = { path = "../dvr-core" }
+dvr-input = { path = "../dvr-input" }
 winit = "0.30"
 
 [lints.clippy]

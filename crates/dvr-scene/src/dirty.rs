@@ -53,9 +53,7 @@ impl DirtyFlags {
 
     /// Every category at once — a structural change that invalidates all passes for a node.
     pub const fn all() -> DirtyFlags {
-        DirtyFlags(
-            (1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4),
-        )
+        DirtyFlags((1 << 0) | (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4))
     }
 }
 
@@ -83,8 +81,8 @@ mod tests {
         d |= DirtyFlags::PAINT;
         assert!(d.contains(DirtyFlags::PAINT));
         assert!(!d.contains(DirtyFlags::LAYOUT));
-        d = d | DirtyFlags::LAYOUT;
-        assert!(d.contains(DirtyFlags::PAINT | DirtyFlags::LAYOUT));
+        let e = d | DirtyFlags::LAYOUT;
+        assert!(e.contains(DirtyFlags::PAINT | DirtyFlags::LAYOUT));
     }
 
     #[test]

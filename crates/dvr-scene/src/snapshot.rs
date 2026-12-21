@@ -13,7 +13,7 @@
 use dvr_core::{Color, Corners, Rect};
 
 use crate::id::NodeId;
-use crate::node::{FontId, ResourceId};
+use crate::node::{FontId, Interaction, ResourceId};
 
 /// What to draw for one snapshot node. Colours here already carry effective opacity; the renderer maps each
 /// variant onto an existing Milestone-1 pipeline (rect / rrect / image / text) with no further scene maths.
@@ -21,9 +21,16 @@ use crate::node::{FontId, ResourceId};
 pub enum Paint {
     /// A structural node that draws nothing itself (a container); it still contributes its subtree.
     None,
-    Solid { color: Color },
-    Rounded { color: Color, corners: Corners },
-    Image { resource: ResourceId },
+    Solid {
+        color: Color,
+    },
+    Rounded {
+        color: Color,
+        corners: Corners,
+    },
+    Image {
+        resource: ResourceId,
+    },
     Text {
         font: FontId,
         text: String,
@@ -50,10 +57,16 @@ pub struct SnapshotNode {
     pub version: u64,
     /// Tree depth (root = 0); handy for debug and for future clip-layer grouping.
     pub depth: u32,
+    /// The parent recorded at capture (`None` for the root). Lets the interaction engine build a root→target
+    /// dispatch route from the immutable snapshot alone, without touching the live scene.
+    pub parent: Option<NodeId>,
     /// Resolved, screen-space rect in logical pixels (origin includes every ancestor translation).
     pub world: Rect,
     /// Effective opacity (`0..=1`), already multiplied into [`Paint`] colours.
     pub opacity: f32,
+    /// The authored interaction metadata as captured, so hit testing and focus traversal read eligibility
+    /// straight from the snapshot rather than reaching back into the mutable scene.
+    pub interaction: Interaction,
     pub paint: Paint,
 }
 
@@ -100,16 +113,20 @@ mod tests {
                 id: NodeId::new(0, 0),
                 version: 1,
                 depth: 0,
+                parent: None,
                 world: Rect::new(0.0, 0.0, 100.0, 100.0),
                 opacity: 1.0,
+                interaction: Interaction::default(),
                 paint: Paint::None,
             },
             SnapshotNode {
                 id: NodeId::new(1, 0),
                 version: 3,
                 depth: 1,
+                parent: Some(NodeId::new(0, 0)),
                 world: Rect::new(10.0, 10.0, 50.0, 20.0),
                 opacity: 0.5,
+                interaction: Interaction::default(),
                 paint: Paint::Solid {
                     color: Color::rgba(1.0, 0.0, 0.0, 0.5),
                 },

@@ -1,0 +1,19 @@
+[package]
+name = "dvr-layout"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "DVR layout: a GPU-independent measure/arrange engine (absolute, flex, grid) over a dvr-scene tree, with an incremental cache and pass statistics."
+license = "MIT"
+publish = false
+
+# The layout engine reads scene structure and declared styles and writes resolved geometry back into the
+# scene's per-node `resolved` slot. It never names a GPU or windowing type, so it is fully testable headless
+# and the renderer can keep consuming plain snapshots. `dvr-scene` depends on `dvr-core` alone; `dvr-layout`
+# adds nothing above that, so the whole stack stays wgpu-free.
+[dependencies]
+dvr-core = { path = "../dvr-core" }
+dvr-scene = { path = "../dvr-scene" }
+
+[lints.clippy]
+all = "warn"

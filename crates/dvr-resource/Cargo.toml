@@ -1,0 +1,19 @@
+[package]
+name = "dvr-resource"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "DVR resources: logical resource identity, CPU asset storage, asynchronous loading, deduplication, budgets and eviction — with no dependency on a GPU device."
+license = "MIT"
+publish = false
+
+# Milestone 6's central rule: a resource's *identity* and its *bytes* must outlive the device that displays
+# them. That is only enforceable if the code holding them cannot name wgpu at all, so this crate depends on
+# the shared vocabulary (dvr-core) and the decoders (image, png/jpeg — the same ones dvr-render used directly
+# until now) and nothing else. GPU realisation, upload and release stay in dvr-render.
+[dependencies]
+dvr-core = { path = "../dvr-core" }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+
+[lints.clippy]
+all = "warn"

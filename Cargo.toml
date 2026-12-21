@@ -9,8 +9,12 @@ default-members = ["."]
 members = [
     "crates/dvr-core",
     "crates/dvr-scene",
+    "crates/dvr-layout",
+    "crates/dvr-input",
+    "crates/dvr-interaction",
     "crates/dvr-window",
     "crates/dvr-render",
+    "crates/dvr-resource",
     "crates/first_window",
 ]
 

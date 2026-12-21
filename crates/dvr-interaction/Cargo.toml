@@ -1,0 +1,20 @@
+[package]
+name = "dvr-interaction"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "DVR interaction: GPU- and window-independent hit testing, capture/target/bubble event dispatch, pointer lifecycle, focus traversal, and transient interaction state over a dvr-scene snapshot."
+license = "MIT"
+publish = false
+
+# The interaction engine consumes normalized `dvr-input` events and immutable `dvr-scene` snapshots and emits
+# structured interaction results. It names NO wgpu and NO winit type — a windowing backend feeds it events and a
+# renderer reads its state — so the whole engine is testable headless. Focus traversal lives here (not a separate
+# crate) because it is small and tightly coupled to dispatch and transient state; see DVR_MILESTONE_4.md.
+[dependencies]
+dvr-core = { path = "../dvr-core" }
+dvr-scene = { path = "../dvr-scene" }
+dvr-input = { path = "../dvr-input" }
+
+[lints.clippy]
+all = "warn"

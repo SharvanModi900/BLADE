@@ -17,9 +17,16 @@ path = "src/main.rs"
 # without committing a binary asset to the repository.
 [dependencies]
 dvr-core = { path = "../dvr-core" }
+dvr-scene = { path = "../dvr-scene" }
 dvr-window = { path = "../dvr-window" }
 dvr-render = { path = "../dvr-render" }
 image = { version = "0.25", default-features = false, features = ["png"] }
+
+# The interaction_demo example wires Milestone 4's engine to the renderer. They are example-only (the
+# first_window binary predates them), so they land as dev-dependencies rather than the crate's own.
+[dev-dependencies]
+dvr-input = { path = "../dvr-input" }
+dvr-interaction = { path = "../dvr-interaction" }
 
 [lints.clippy]
 all = "warn"

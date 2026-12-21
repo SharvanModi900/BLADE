@@ -51,8 +51,12 @@ impl fmt::Display for SceneError {
             }
             SceneError::InvalidParent(id) => write!(f, "{id} is not a valid parent"),
             SceneError::Cycle => write!(f, "operation would create a cycle in the scene"),
-            SceneError::CannotRemoveRoot => write!(f, "the root node cannot be removed or re-parented"),
-            SceneError::DuplicateChild(id) => write!(f, "node {id} is already a child of this parent"),
+            SceneError::CannotRemoveRoot => {
+                write!(f, "the root node cannot be removed or re-parented")
+            }
+            SceneError::DuplicateChild(id) => {
+                write!(f, "node {id} is already a child of this parent")
+            }
             SceneError::ChildStale(id) => write!(f, "child node {id} is stale"),
             SceneError::Invalid(msg) => write!(f, "invalid scene argument: {msg}"),
         }

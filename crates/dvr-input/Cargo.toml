@@ -1,0 +1,18 @@
+[package]
+name = "dvr-input"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "DVR input: a normalized, winit-independent event vocabulary (pointer, keyboard, modifiers, focus) in logical pixels for the interaction engine."
+license = "MIT"
+publish = false
+
+# Pure data: the normalized event model every higher layer (hit-testing, dispatch, the eventual widget layer)
+# consumes, expressed in DVR's own geometry. It names NO winit and NO wgpu type — `dvr-window` translates winit
+# into these events, so the interaction core never depends on a windowing backend. Depends only on `dvr-core`
+# for `Vec2`.
+[dependencies]
+dvr-core = { path = "../dvr-core" }
+
+[lints.clippy]
+all = "warn"

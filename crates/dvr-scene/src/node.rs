@@ -9,7 +9,7 @@
 //! rather than through a widget trait hierarchy. Milestone 2 wants the minimum vocabulary the renderer needs
 //! to project the scene, and an enum is that: adding a kind is one variant, and matching is exhaustive.
 
-use dvr_core::{Color, Corners, Size, Vec2};
+use dvr_core::{Color, Corners, LayoutStyle, Size, Vec2};
 
 use crate::dirty::DirtyFlags;
 use crate::id::NodeId;
@@ -110,6 +110,64 @@ impl VisualState {
     }
 }
 
+/// A resolved layout box committed back onto a node by the layout engine (`dvr-layout`), in the node's local
+/// (parent-relative) space — the same coordinate frame as [`VisualState::position`] / [`VisualState::size`].
+///
+/// It is deliberately *separate* from the authored `VisualState`: the layout engine reads the authored size as
+/// a content hint and writes the solved box here, so committing a result never changes the engine's own inputs
+/// and cannot cause layout oscillation. `snapshot()` prefers `resolved` when present, so a laid-out scene
+/// renders its computed geometry while an un-laid-out one keeps its authored placement unchanged.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ResolvedGeom {
+    pub position: Vec2,
+    pub size: Size,
+}
+
+/// How a node participates in pointer hit testing.
+///
+/// The four policies are exactly the four combinations of two independent questions — *is this node's own box
+/// a hit target?* and *are its descendants searched?* — so each has a distinct, implementable meaning and the
+/// engine never has to approximate an unsupported case:
+///
+/// | policy                | own box | descendants |
+/// |-----------------------|---------|-------------|
+/// | [`None`]              | no      | no          |
+/// | [`Bounds`]            | yes     | no          |
+/// | [`ChildrenOnly`]      | no      | yes         |
+/// | [`BoundsAndChildren`] | yes     | yes         |
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum HitTestPolicy {
+    /// Fully pointer-transparent: neither this node nor its subtree is ever hit.
+    None,
+    /// This node's own box is a target, but its subtree is not searched — an opaque leaf for hit testing.
+    Bounds,
+    /// This node's box is not a target; only its descendants can be hit — a pass-through group.
+    ChildrenOnly,
+    /// Both this node's box and its descendants are candidates; the topmost candidate wins. The default: correct
+    /// for leaves (nothing below to search) and for interactive groups alike.
+    #[default]
+    BoundsAndChildren,
+}
+
+/// Declarative interaction metadata authored on a node — the *inputs* the interaction engine reads.
+///
+/// Like [`LayoutStyle`], this is authored state, not computed or transient state: hover/pressed/focus live
+/// exclusively in `dvr-interaction`, so mutating interaction *state* can never corrupt this authored record and
+/// vice-versa. Defaults keep a node inert-to-focus but hit-testable, which is harmless until the (new) engine
+/// actually consults it, so existing scenes are unaffected.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Interaction {
+    /// Pointer hit-testing policy for this node.
+    pub hit_test: HitTestPolicy,
+    /// Whether the node takes part in keyboard focus traversal.
+    pub focusable: bool,
+    /// A disabled node is inert: skipped by hit testing and focus. The app renders it greyed-out.
+    pub disabled: bool,
+    /// Relative keyboard-traversal weight. Focus order sorts by `(focus_order, scene pre-order)`, so equal
+    /// weights (the default `0`) fall back to deterministic scene order while negatives/positives pull forward.
+    pub focus_order: i32,
+}
+
 /// The semantic type of a node and the content specific to it.
 #[derive(Clone, Debug, PartialEq)]
 pub enum NodeKind {
@@ -180,6 +238,18 @@ pub struct Node {
     pub id: NodeId,
     pub kind: NodeKind,
     pub state: VisualState,
+    /// The node's *declared* layout intent (display mode, sizing, flex/grid properties). Separate from
+    /// `state`: the layout engine reads this to compute geometry and writes the solved result back into
+    /// `state.position`/`state.size`. Defaulting to `Display::Block` leaves an existing node's authored
+    /// geometry untouched, so Milestone-2 scenes are unaffected until a style is set.
+    pub layout: LayoutStyle,
+    /// The node's authored interaction metadata (hit-test policy, focusable, disabled, focus order). Separate
+    /// from transient interaction state, which lives only in `dvr-interaction`; the default keeps existing
+    /// scenes behaving exactly as before (inert to focus) until a policy is declared.
+    pub interaction: Interaction,
+    /// Geometry committed by the layout engine, if any. `None` until a layout pass runs, so the snapshot falls
+    /// back to the authored `state` and Milestone-2 behaviour is preserved exactly.
+    pub(crate) resolved: Option<ResolvedGeom>,
     /// Bumped on every accepted mutation of this node; the snapshot records it and acknowledge uses it to
     /// avoid clearing dirty flags for edits that happened after the snapshot was taken.
     pub(crate) version: u64,
@@ -196,6 +266,9 @@ impl Node {
             id,
             kind,
             state,
+            layout: LayoutStyle::default(),
+            interaction: Interaction::default(),
+            resolved: None,
             version: 1,
             parent: None,
             children: Vec::new(),
@@ -215,6 +288,18 @@ impl Node {
     }
     pub fn dirty(&self) -> DirtyFlags {
         self.dirty
+    }
+    /// The declared layout intent for this node.
+    pub fn layout(&self) -> &LayoutStyle {
+        &self.layout
+    }
+    /// The authored interaction metadata for this node.
+    pub fn interaction(&self) -> Interaction {
+        self.interaction
+    }
+    /// The layout-engine-resolved box, if a layout pass has committed one.
+    pub fn resolved(&self) -> Option<ResolvedGeom> {
+        self.resolved
     }
 }
 
@@ -240,8 +325,10 @@ mod tests {
 
     #[test]
     fn validate_rejects_non_finite_and_out_of_range() {
-        let mut s = VisualState::default();
-        s.opacity = 1.5;
+        let mut s = VisualState {
+            opacity: 1.5,
+            ..VisualState::default()
+        };
         assert!(s.validate().is_err());
         s.opacity = f32::NAN;
         assert!(s.validate().is_err());
@@ -295,5 +382,21 @@ mod tests {
         // A sanity touch of geometry vocabulary so the import is exercised.
         let _ = Rect::ZERO;
         let _ = Corners::NONE;
+    }
+
+    #[test]
+    fn interaction_defaults_are_hit_testable_but_unfocusable() {
+        let i = Interaction::default();
+        assert_eq!(i.hit_test, HitTestPolicy::BoundsAndChildren);
+        assert!(!i.focusable);
+        assert!(!i.disabled);
+        assert_eq!(i.focus_order, 0);
+        // A fresh node carries the default metadata without any authoring.
+        let n = new_node(
+            NodeId::new(0, 0),
+            NodeKind::Container,
+            VisualState::default(),
+        );
+        assert_eq!(n.interaction(), Interaction::default());
     }
 }

@@ -12,12 +12,13 @@
 
 use std::collections::HashSet;
 
-use dvr_core::{Color, Rect, Size, Vec2};
+use dvr_core::{Color, LayoutStyle, Rect, Size, Vec2};
 
 use crate::dirty::DirtyFlags;
 use crate::error::{SceneError, SceneResult};
 use crate::id::NodeId;
-use crate::node::{Node, NodeKind, ResourceId, Transform, VisualState, new_node};
+use crate::node::Interaction;
+use crate::node::{Node, NodeKind, ResolvedGeom, ResourceId, Transform, VisualState, new_node};
 use crate::snapshot::{Paint, SceneSnapshot, SnapshotNode};
 
 /// One arena cell: a node or, after removal, a vacancy with a bumped generation.
@@ -88,7 +89,13 @@ impl Scene {
     pub fn get(&self, id: NodeId) -> SceneResult<&Node> {
         self.slots
             .get(id.index() as usize)
-            .and_then(|s| if s.generation == id.generation() { s.node.as_ref() } else { None })
+            .and_then(|s| {
+                if s.generation == id.generation() {
+                    s.node.as_ref()
+                } else {
+                    None
+                }
+            })
             .ok_or(SceneError::Stale(id))
     }
 
@@ -224,6 +231,46 @@ impl Scene {
         self.create_node(root, kind, state)
     }
 
+    /// Create `kind` with a declared [`LayoutStyle`] under `parent`. Validating the style alongside the state
+    /// and kind means an ill-formed layout is refused before any slot is allocated.
+    pub fn create_node_with_layout(
+        &mut self,
+        parent: NodeId,
+        kind: NodeKind,
+        state: VisualState,
+        layout: LayoutStyle,
+    ) -> SceneResult<NodeId> {
+        if !self.is_live(parent) {
+            return Err(SceneError::InvalidParent(parent));
+        }
+        state
+            .validate()
+            .map_err(SceneError::Invalid)
+            .and_then(|_| kind.validate().map_err(SceneError::Invalid))
+            .and_then(|_| layout.validate().map_err(SceneError::Invalid))?;
+
+        let id = self.alloc_slot();
+        let mut node = new_node(id, kind, state);
+        node.layout = layout;
+        self.slots[id.index() as usize].node = Some(node);
+        let pindex = parent.index() as usize;
+        self.slots[pindex]
+            .node
+            .as_mut()
+            .expect("parent live")
+            .children
+            .push(id);
+        self.slots[id.index() as usize]
+            .node
+            .as_mut()
+            .expect("just set")
+            .parent = Some(parent);
+        self.mark(parent, DirtyFlags::HIERARCHY | DirtyFlags::PAINT);
+        self.mark(id, DirtyFlags::all());
+        self.revision += 1;
+        Ok(id)
+    }
+
     /// Remove `id` and its whole subtree. The root cannot be removed. Detaches from the parent (marking it
     /// hierarchy-dirty) then frees every slot in the subtree, bumping each generation so outstanding handles
     /// to any removed node become stale.
@@ -340,7 +387,11 @@ impl Scene {
             self.slots[pi].node.as_mut().expect("parent live").children = without;
         }
         let pi = parent.index() as usize;
-        let len = self.slots[pi].node.as_ref().map(|n| n.children.len()).unwrap_or(0);
+        let len = self.slots[pi]
+            .node
+            .as_ref()
+            .map(|n| n.children.len())
+            .unwrap_or(0);
         self.slots[pi]
             .node
             .as_mut()
@@ -421,12 +472,9 @@ impl Scene {
     }
 
     pub fn update_opacity(&mut self, id: NodeId, opacity: f32) -> SceneResult<()> {
-        self.update_state(
-            id,
-            DirtyFlags::PAINT,
-            DirtyFlags::PAINT,
-            move |s| s.opacity = opacity,
-        )
+        self.update_state(id, DirtyFlags::PAINT, DirtyFlags::PAINT, move |s| {
+            s.opacity = opacity
+        })
     }
 
     /// Change the node's fill colour. Valid for rectangle / rounded-rectangle / button backgrounds.
@@ -435,8 +483,9 @@ impl Scene {
         {
             let node = self.get_mut(id)?;
             match &mut node.kind {
-                NodeKind::Rectangle { color: c }
-                | NodeKind::RoundedRectangle { color: c, .. } => *c = color,
+                NodeKind::Rectangle { color: c } | NodeKind::RoundedRectangle { color: c, .. } => {
+                    *c = color
+                }
                 NodeKind::Button { bg, .. } => *bg = color,
                 other => {
                     return Err(SceneError::WrongKind {
@@ -492,6 +541,110 @@ impl Scene {
         self.mark(id, DirtyFlags::RESOURCE | DirtyFlags::PAINT);
         self.revision += 1;
         Ok(())
+    }
+
+    /// Declare (or change) a node's [`LayoutStyle`]. A layout edit marks the node and its subtree layout-dirty
+    /// — a container resizing moves what is inside it — and bumps version/revision like any other mutation. A
+    /// no-op change (identical style) commits nothing, so re-declaring the same style never spuriously
+    /// invalidates layout. Validated first, so an illegal style leaves the node untouched.
+    pub fn set_layout(&mut self, id: NodeId, layout: LayoutStyle) -> SceneResult<()> {
+        layout.validate().map_err(SceneError::Invalid)?;
+        {
+            let node = self.get_mut(id)?;
+            if node.layout == layout {
+                return Ok(());
+            }
+            node.layout = layout;
+            node.version += 1;
+        }
+        self.mark_subtree(id, DirtyFlags::LAYOUT);
+        self.revision += 1;
+        Ok(())
+    }
+
+    /// Commit a layout-engine-resolved box onto `id`, so subsequent snapshots carry the computed geometry.
+    ///
+    /// This writes only [`Node::resolved`] — never the authored [`VisualState`] — so a layout pass reading the
+    /// authored size as its content hint is unaffected by its own commit (no oscillation). It bumps `version`
+    /// and marks paint/hit dirty (the box moved, so it must redraw and re-test) but leaves the scene `LAYOUT`
+    /// flag alone: whether the *next* layout is needed is the engine's decision, not a scene mutation.
+    pub fn set_resolved(&mut self, id: NodeId, position: Vec2, size: Size) -> SceneResult<()> {
+        if !position.x.is_finite()
+            || !position.y.is_finite()
+            || !size.width.is_finite()
+            || !size.height.is_finite()
+        {
+            return Err(SceneError::Invalid(
+                "resolved geometry must be finite".into(),
+            ));
+        }
+        {
+            let node = self.get_mut(id)?;
+            let next = ResolvedGeom { position, size };
+            if node.resolved == Some(next) {
+                return Ok(());
+            }
+            node.resolved = Some(next);
+            node.version += 1;
+        }
+        self.mark(id, DirtyFlags::PAINT | DirtyFlags::HIT);
+        self.revision += 1;
+        Ok(())
+    }
+
+    /// Set the whole authored [`Interaction`] record at once.
+    ///
+    /// Same validate-then-commit rule as [`Scene::set_layout`]: writing an identical value commits nothing (so
+    /// re-declaring the same metadata never spuriously invalidates), while any real change bumps `version`,
+    /// marks the node hit-dirty (pointer eligibility may have changed), and — when `disabled` toggles — also
+    /// paint-dirty, since a disabled node is conventionally drawn greyed-out. This edits only authored metadata;
+    /// it never touches transient interaction state (which lives in `dvr-interaction`) or visual/layout state.
+    pub fn set_interaction(&mut self, id: NodeId, interaction: Interaction) -> SceneResult<()> {
+        let paint_changed = self.get(id)?.interaction.disabled != interaction.disabled;
+        {
+            let node = self.get_mut(id)?;
+            if node.interaction == interaction {
+                return Ok(());
+            }
+            node.interaction = interaction;
+            node.version += 1;
+        }
+        let flags = if paint_changed {
+            DirtyFlags::HIT | DirtyFlags::PAINT
+        } else {
+            DirtyFlags::HIT
+        };
+        self.mark(id, flags);
+        self.revision += 1;
+        Ok(())
+    }
+
+    /// Declare a node's pointer [`HitTestPolicy`](crate::node::HitTestPolicy).
+    pub fn set_hit_test(
+        &mut self,
+        id: NodeId,
+        hit_test: crate::node::HitTestPolicy,
+    ) -> SceneResult<()> {
+        let cur = self.get(id)?.interaction;
+        self.set_interaction(id, Interaction { hit_test, ..cur })
+    }
+
+    /// Mark whether a node takes part in keyboard focus traversal.
+    pub fn set_focusable(&mut self, id: NodeId, focusable: bool) -> SceneResult<()> {
+        let cur = self.get(id)?.interaction;
+        self.set_interaction(id, Interaction { focusable, ..cur })
+    }
+
+    /// Mark a node inert (disabled) or live. Also repaints, since a disabled node reads as greyed-out.
+    pub fn set_disabled(&mut self, id: NodeId, disabled: bool) -> SceneResult<()> {
+        let cur = self.get(id)?.interaction;
+        self.set_interaction(id, Interaction { disabled, ..cur })
+    }
+
+    /// Set a node's relative focus-traversal weight.
+    pub fn set_focus_order(&mut self, id: NodeId, focus_order: i32) -> SceneResult<()> {
+        let cur = self.get(id)?.interaction;
+        self.set_interaction(id, Interaction { focus_order, ..cur })
     }
 
     // ---- Change tracking ----
@@ -573,14 +726,21 @@ impl Scene {
                 break;
             }
             budget -= 1;
-            let Some(node) = self.get(id).ok() else { continue };
+            let Some(node) = self.get(id).ok() else {
+                continue;
+            };
             if node.id != id {
                 continue;
             }
-            let local_origin = node.state.position + node.state.transform.offset;
+            let base_pos = node
+                .resolved
+                .map(|r| r.position)
+                .unwrap_or(node.state.position);
+            let base_size = node.resolved.map(|r| r.size).unwrap_or(node.state.size);
+            let local_origin = base_pos + node.state.transform.offset;
             let world_origin = origin + local_origin;
-            let w = (node.state.size.width * node.state.transform.scale).max(0.0);
-            let h = (node.state.size.height * node.state.transform.scale).max(0.0);
+            let w = (base_size.width * node.state.transform.scale).max(0.0);
+            let h = (base_size.height * node.state.transform.scale).max(0.0);
             let world = Rect::new(world_origin.x, world_origin.y, w, h);
             let eff_opacity = (parent_opacity * node.state.opacity).clamp(0.0, 1.0);
             let visible = parent_visible && node.state.visible;
@@ -593,8 +753,10 @@ impl Scene {
                 id,
                 version: node.version,
                 depth,
+                parent: node.parent,
                 world,
                 opacity: eff_opacity,
+                interaction: node.interaction,
                 paint,
             });
 
@@ -663,6 +825,14 @@ impl Scene {
     }
     pub fn kind(&self, id: NodeId) -> Option<NodeKind> {
         self.get(id).ok().map(|n| n.kind.clone())
+    }
+    /// The node's declared layout style (cloned), or `None` if stale.
+    pub fn layout(&self, id: NodeId) -> Option<LayoutStyle> {
+        self.get(id).ok().map(|n| n.layout.clone())
+    }
+    /// The node's authored interaction metadata, or `None` if stale.
+    pub fn interaction(&self, id: NodeId) -> Option<Interaction> {
+        self.get(id).ok().map(|n| n.interaction)
     }
     /// The world rect a node would resolve to right now (used to assert snapshot maths without building one).
     pub fn world_rect(&self, id: NodeId) -> Option<Rect> {
@@ -773,7 +943,10 @@ mod tests {
         let mut s = Scene::new();
         let root = s.root();
         assert_eq!(s.remove_node(root), Err(SceneError::CannotRemoveRoot));
-        assert_eq!(s.set_parent(root, root, None), Err(SceneError::CannotRemoveRoot));
+        assert_eq!(
+            s.set_parent(root, root, None),
+            Err(SceneError::CannotRemoveRoot)
+        );
     }
 
     #[test]
@@ -793,7 +966,10 @@ mod tests {
         assert_eq!(a.index(), b.index());
         assert_eq!(b.generation(), a.generation() + 1);
         assert_ne!(a, b);
-        assert!(!s.is_live(a), "old handle must not resolve to the new occupant");
+        assert!(
+            !s.is_live(a),
+            "old handle must not resolve to the new occupant"
+        );
         assert!(s.is_live(b));
     }
 
@@ -801,10 +977,22 @@ mod tests {
     fn subtree_removal_frees_every_descendant() {
         let mut s = Scene::new();
         let root = s.root();
-        let a = s.add(NodeKind::Container, vstate(0.0, 0.0, 100.0, 100.0)).unwrap();
+        let a = s
+            .add(NodeKind::Container, vstate(0.0, 0.0, 100.0, 100.0))
+            .unwrap();
         let _ = root;
-        let b = s.create_node(a, NodeKind::Container, vstate(0.0, 0.0, 10.0, 10.0)).unwrap();
-        let c = s.create_node(b, NodeKind::Rectangle { color: Color::BLACK }, vstate(0.0, 0.0, 4.0, 4.0)).unwrap();
+        let b = s
+            .create_node(a, NodeKind::Container, vstate(0.0, 0.0, 10.0, 10.0))
+            .unwrap();
+        let c = s
+            .create_node(
+                b,
+                NodeKind::Rectangle {
+                    color: Color::BLACK,
+                },
+                vstate(0.0, 0.0, 4.0, 4.0),
+            )
+            .unwrap();
         assert_eq!(s.len(), 4);
         s.remove_node(a).unwrap();
         assert!(!s.is_live(a) && !s.is_live(b) && !s.is_live(c));
@@ -814,9 +1002,15 @@ mod tests {
     #[test]
     fn reparent_moves_edges_and_blocks_cycles() {
         let mut s = Scene::new();
-        let a = s.add(NodeKind::Container, vstate(0.0, 0.0, 10.0, 10.0)).unwrap();
-        let b = s.create_node(a, NodeKind::Container, vstate(0.0, 0.0, 5.0, 5.0)).unwrap();
-        let d = s.add(NodeKind::Container, vstate(0.0, 0.0, 8.0, 8.0)).unwrap();
+        let a = s
+            .add(NodeKind::Container, vstate(0.0, 0.0, 10.0, 10.0))
+            .unwrap();
+        let b = s
+            .create_node(a, NodeKind::Container, vstate(0.0, 0.0, 5.0, 5.0))
+            .unwrap();
+        let d = s
+            .add(NodeKind::Container, vstate(0.0, 0.0, 8.0, 8.0))
+            .unwrap();
         // While b still hangs from a, moving a under b (or under itself) would cycle.
         assert_eq!(s.set_parent(a, b, None), Err(SceneError::Cycle));
         assert_eq!(s.set_parent(a, a, None), Err(SceneError::Cycle));
@@ -835,9 +1029,27 @@ mod tests {
     #[test]
     fn no_duplicate_child_reference_after_reorder() {
         let mut s = Scene::new();
-        let a = s.add(NodeKind::Container, vstate(0.0, 0.0, 10.0, 10.0)).unwrap();
-        let c1 = s.create_node(a, NodeKind::Rectangle { color: Color::BLACK }, vstate(0.0, 0.0, 1.0, 1.0)).unwrap();
-        let _c2 = s.create_node(a, NodeKind::Rectangle { color: Color::BLACK }, vstate(0.0, 0.0, 1.0, 1.0)).unwrap();
+        let a = s
+            .add(NodeKind::Container, vstate(0.0, 0.0, 10.0, 10.0))
+            .unwrap();
+        let c1 = s
+            .create_node(
+                a,
+                NodeKind::Rectangle {
+                    color: Color::BLACK,
+                },
+                vstate(0.0, 0.0, 1.0, 1.0),
+            )
+            .unwrap();
+        let _c2 = s
+            .create_node(
+                a,
+                NodeKind::Rectangle {
+                    color: Color::BLACK,
+                },
+                vstate(0.0, 0.0, 1.0, 1.0),
+            )
+            .unwrap();
         // Reordering within the same parent must not duplicate the reference.
         s.reorder(c1, 1).unwrap();
         let kids = s.get(a).unwrap().children();
@@ -864,8 +1076,22 @@ mod tests {
     #[test]
     fn dirty_tracking_is_local_not_global() {
         let mut s = Scene::new();
-        let a = s.add(NodeKind::Rectangle { color: Color::BLACK }, vstate(0.0, 0.0, 10.0, 10.0)).unwrap();
-        let b = s.add(NodeKind::Rectangle { color: Color::BLACK }, vstate(0.0, 0.0, 10.0, 10.0)).unwrap();
+        let a = s
+            .add(
+                NodeKind::Rectangle {
+                    color: Color::BLACK,
+                },
+                vstate(0.0, 0.0, 10.0, 10.0),
+            )
+            .unwrap();
+        let b = s
+            .add(
+                NodeKind::Rectangle {
+                    color: Color::BLACK,
+                },
+                vstate(0.0, 0.0, 10.0, 10.0),
+            )
+            .unwrap();
         // Clear all initial dirt.
         let snap = s.snapshot();
         s.acknowledge(&snap);
@@ -882,9 +1108,26 @@ mod tests {
     #[test]
     fn geometry_change_dirties_the_subtree_only() {
         let mut s = Scene::new();
-        let parent = s.add(NodeKind::Container, vstate(0.0, 0.0, 100.0, 100.0)).unwrap();
-        let kid = s.create_node(parent, NodeKind::Rectangle { color: Color::BLACK }, vstate(1.0, 1.0, 10.0, 10.0)).unwrap();
-        let outsider = s.add(NodeKind::Rectangle { color: Color::BLACK }, vstate(0.0, 0.0, 5.0, 5.0)).unwrap();
+        let parent = s
+            .add(NodeKind::Container, vstate(0.0, 0.0, 100.0, 100.0))
+            .unwrap();
+        let kid = s
+            .create_node(
+                parent,
+                NodeKind::Rectangle {
+                    color: Color::BLACK,
+                },
+                vstate(1.0, 1.0, 10.0, 10.0),
+            )
+            .unwrap();
+        let outsider = s
+            .add(
+                NodeKind::Rectangle {
+                    color: Color::BLACK,
+                },
+                vstate(0.0, 0.0, 5.0, 5.0),
+            )
+            .unwrap();
         let snap = s.snapshot();
         s.acknowledge(&snap);
         s.update_size(parent, Size::new(200.0, 200.0)).unwrap();
@@ -897,7 +1140,9 @@ mod tests {
     #[test]
     fn snapshot_resolves_world_rects_and_opacity() {
         let mut s = Scene::new();
-        let container = s.add(NodeKind::Container, vstate(10.0, 20.0, 100.0, 100.0)).unwrap();
+        let container = s
+            .add(NodeKind::Container, vstate(10.0, 20.0, 100.0, 100.0))
+            .unwrap();
         s.update_opacity(container, 0.5).unwrap();
         let kid = s
             .create_node(
@@ -924,10 +1169,39 @@ mod tests {
     fn snapshot_skips_invisible_subtrees_in_deterministic_order() {
         let mut s = Scene::new();
         let root = s.root();
-        let a = s.add(NodeKind::Rectangle { color: Color::BLACK }, vstate(0.0, 0.0, 10.0, 10.0)).unwrap();
-        let hidden = s.add(NodeKind::Rectangle { color: Color::BLACK }, vstate(0.0, 0.0, 10.0, 10.0)).unwrap();
-        let hidden_kid = s.create_node(hidden, NodeKind::Rectangle { color: Color::BLACK }, vstate(0.0, 0.0, 5.0, 5.0)).unwrap();
-        let c = s.add(NodeKind::Rectangle { color: Color::BLACK }, vstate(0.0, 0.0, 10.0, 10.0)).unwrap();
+        let a = s
+            .add(
+                NodeKind::Rectangle {
+                    color: Color::BLACK,
+                },
+                vstate(0.0, 0.0, 10.0, 10.0),
+            )
+            .unwrap();
+        let hidden = s
+            .add(
+                NodeKind::Rectangle {
+                    color: Color::BLACK,
+                },
+                vstate(0.0, 0.0, 10.0, 10.0),
+            )
+            .unwrap();
+        let hidden_kid = s
+            .create_node(
+                hidden,
+                NodeKind::Rectangle {
+                    color: Color::BLACK,
+                },
+                vstate(0.0, 0.0, 5.0, 5.0),
+            )
+            .unwrap();
+        let c = s
+            .add(
+                NodeKind::Rectangle {
+                    color: Color::BLACK,
+                },
+                vstate(0.0, 0.0, 10.0, 10.0),
+            )
+            .unwrap();
         s.update_visibility(hidden, false).unwrap();
         let snap = s.snapshot();
         let ids: Vec<NodeId> = snap.nodes().iter().map(|n| n.id).collect();
@@ -943,19 +1217,35 @@ mod tests {
     fn acknowledge_clears_rendered_but_keeps_concurrent_edits() {
         let mut s = Scene::new();
         let a = s
-            .add(NodeKind::Rectangle { color: Color::BLACK }, vstate(0.0, 0.0, 10.0, 10.0))
+            .add(
+                NodeKind::Rectangle {
+                    color: Color::BLACK,
+                },
+                vstate(0.0, 0.0, 10.0, 10.0),
+            )
             .unwrap();
         let b = s
-            .add(NodeKind::Rectangle { color: Color::BLACK }, vstate(0.0, 0.0, 10.0, 10.0))
+            .add(
+                NodeKind::Rectangle {
+                    color: Color::BLACK,
+                },
+                vstate(0.0, 0.0, 10.0, 10.0),
+            )
             .unwrap();
         // Capture a snapshot; the renderer works from it while the scene keeps living.
         let snap = s.snapshot();
         s.acknowledge(&snap);
-        assert!(s.changed_nodes().is_empty(), "everything captured and unchanged is clean");
+        assert!(
+            s.changed_nodes().is_empty(),
+            "everything captured and unchanged is clean"
+        );
         // An edit lands *after* the snapshot was captured (as if during rendering).
         s.update_position(b, Vec2::new(9.0, 9.0)).unwrap();
         let captured_b = snap.nodes().iter().find(|n| n.id == b).unwrap().version;
-        assert!(s.get(b).unwrap().version() > captured_b, "b advanced past the capture");
+        assert!(
+            s.get(b).unwrap().version() > captured_b,
+            "b advanced past the capture"
+        );
         // Re-acknowledging the same (stale) snapshot must NOT wipe b's pending change...
         s.acknowledge(&snap);
         assert!(
@@ -983,12 +1273,43 @@ mod tests {
     #[test]
     fn wrong_kind_updates_are_refused() {
         let mut s = Scene::new();
-        let r = s.add(NodeKind::Rectangle { color: Color::BLACK }, vstate(0.0, 0.0, 10.0, 10.0)).unwrap();
-        let t = s.add(NodeKind::Text { font: 0, text: "hi".into(), size: 12.0, color: Color::BLACK }, vstate(0.0, 0.0, 30.0, 12.0)).unwrap();
-        let img = s.add(NodeKind::Image { resource: 7 }, vstate(0.0, 0.0, 64.0, 64.0)).unwrap();
-        assert!(matches!(s.update_text(r, "x".into()), Err(SceneError::WrongKind { .. })));
-        assert!(matches!(s.update_image(t, 1), Err(SceneError::WrongKind { .. })));
-        assert!(matches!(s.update_appearance(t, Color::BLACK), Err(SceneError::WrongKind { .. })));
+        let r = s
+            .add(
+                NodeKind::Rectangle {
+                    color: Color::BLACK,
+                },
+                vstate(0.0, 0.0, 10.0, 10.0),
+            )
+            .unwrap();
+        let t = s
+            .add(
+                NodeKind::Text {
+                    font: 0,
+                    text: "hi".into(),
+                    size: 12.0,
+                    color: Color::BLACK,
+                },
+                vstate(0.0, 0.0, 30.0, 12.0),
+            )
+            .unwrap();
+        let img = s
+            .add(
+                NodeKind::Image { resource: 7 },
+                vstate(0.0, 0.0, 64.0, 64.0),
+            )
+            .unwrap();
+        assert!(matches!(
+            s.update_text(r, "x".into()),
+            Err(SceneError::WrongKind { .. })
+        ));
+        assert!(matches!(
+            s.update_image(t, 1),
+            Err(SceneError::WrongKind { .. })
+        ));
+        assert!(matches!(
+            s.update_appearance(t, Color::BLACK),
+            Err(SceneError::WrongKind { .. })
+        ));
         // Valid ones succeed and set the right flags.
         s.update_text(t, "bye".into()).unwrap();
         assert!(s.dirty_of(t).contains(DirtyFlags::PAINT));
@@ -1026,5 +1347,127 @@ mod tests {
             }
             _ => panic!("button lost"),
         }
+    }
+
+    #[test]
+    fn create_with_layout_and_set_layout_track_dirty() {
+        let mut s = Scene::new();
+        let root = s.root();
+        let style = LayoutStyle::row();
+        let n = s
+            .create_node_with_layout(
+                root,
+                NodeKind::Container,
+                vstate(0.0, 0.0, 100.0, 40.0),
+                style.clone(),
+            )
+            .unwrap();
+        assert_eq!(s.layout(n), Some(style.clone()));
+        // Changing the layout dirties LAYOUT on the node and bumps version/revision.
+        let v0 = s.get(n).unwrap().version();
+        let rev0 = s.revision();
+        s.set_layout(n, LayoutStyle::column()).unwrap();
+        assert_eq!(s.layout(n), Some(LayoutStyle::column()));
+        assert!(s.dirty_of(n).contains(DirtyFlags::LAYOUT));
+        assert_eq!(s.get(n).unwrap().version(), v0 + 1);
+        assert_eq!(s.revision(), rev0 + 1);
+    }
+
+    #[test]
+    fn set_layout_noop_changes_nothing_and_invalid_is_refused() {
+        let mut s = Scene::new();
+        let n = s
+            .create_node_with_layout(
+                s.root(),
+                NodeKind::Container,
+                vstate(0.0, 0.0, 10.0, 10.0),
+                LayoutStyle::row(),
+            )
+            .unwrap();
+        let v0 = s.get(n).unwrap().version();
+        let rev0 = s.revision();
+        // Re-declaring the identical style is a no-op: no version/revision churn.
+        s.set_layout(n, LayoutStyle::row()).unwrap();
+        assert_eq!(s.get(n).unwrap().version(), v0);
+        assert_eq!(s.revision(), rev0);
+        // An illegal style (negative padding) is refused and leaves the node as it was.
+        let mut bad = LayoutStyle::row();
+        bad.padding.left = -1.0;
+        assert!(matches!(s.set_layout(n, bad), Err(SceneError::Invalid(_))));
+        assert_eq!(s.layout(n), Some(LayoutStyle::row()));
+    }
+
+    #[test]
+    fn resolved_geometry_overrides_authored_in_snapshot() {
+        let mut s = Scene::new();
+        let root = s.root();
+        let n = s
+            .add(
+                NodeKind::Rectangle {
+                    color: Color::BLACK,
+                },
+                vstate(100.0, 100.0, 10.0, 10.0), // authored, ignored once resolved is set
+            )
+            .unwrap();
+        // Before any layout: snapshot uses authored placement.
+        let pre = s.snapshot();
+        assert_eq!(
+            pre.nodes().iter().find(|x| x.id == n).unwrap().world,
+            Rect::new(100.0, 100.0, 10.0, 10.0)
+        );
+        // Commit a resolved box; the snapshot now carries resolved geometry.
+        s.set_resolved(n, Vec2::new(20.0, 30.0), Size::new(64.0, 48.0))
+            .unwrap();
+        let post = s.snapshot();
+        assert_eq!(
+            post.nodes().iter().find(|x| x.id == n).unwrap().world,
+            Rect::new(20.0, 30.0, 64.0, 48.0)
+        );
+        // set_resolved marks paint/hit but not layout, and re-committing the same box is a no-op.
+        assert!(s.dirty_of(n).contains(DirtyFlags::PAINT));
+        let rev = s.revision();
+        s.set_resolved(n, Vec2::new(20.0, 30.0), Size::new(64.0, 48.0))
+            .unwrap();
+        assert_eq!(s.revision(), rev);
+        let _ = root;
+    }
+
+    #[test]
+    fn interaction_metadata_commits_and_marks_appropriately() {
+        use crate::node::{HitTestPolicy, Interaction};
+        let (mut s, n) = rect_scene();
+        // Fresh default: hit-testable by BoundsAndChildren, not focusable, not disabled.
+        assert_eq!(s.interaction(n), Some(Interaction::default()));
+
+        // Clear the initial all-dirty so we can observe exactly what each edit invalidates.
+        let snap = s.snapshot();
+        s.acknowledge(&snap);
+        assert!(s.dirty_of(n).is_empty());
+
+        // Re-declaring the current value commits nothing (revision unchanged).
+        let rev = s.revision();
+        s.set_hit_test(n, HitTestPolicy::BoundsAndChildren).unwrap();
+        assert_eq!(s.revision(), rev);
+
+        // Enabling focus marks HIT only — pointer eligibility may change, appearance does not.
+        s.set_focusable(n, true).unwrap();
+        assert!(s.dirty_of(n).contains(DirtyFlags::HIT));
+        assert!(!s.dirty_of(n).contains(DirtyFlags::PAINT));
+        assert!(s.interaction(n).unwrap().focusable);
+
+        // Acknowledge, then disabling marks BOTH HIT and PAINT (a disabled node reads as greyed-out).
+        let snap = s.snapshot();
+        s.acknowledge(&snap);
+        s.set_disabled(n, true).unwrap();
+        assert!(s.dirty_of(n).contains(DirtyFlags::HIT | DirtyFlags::PAINT));
+        assert!(s.interaction(n).unwrap().disabled);
+
+        // The snapshot carries parent + interaction so dispatch and hit testing read from it alone.
+        s.set_focus_order(n, -5).unwrap();
+        let snap = s.snapshot();
+        let sn = snap.nodes().iter().find(|x| x.id == n).unwrap();
+        assert_eq!(sn.parent, Some(s.root()));
+        assert!(sn.interaction.focusable && sn.interaction.disabled);
+        assert_eq!(sn.interaction.focus_order, -5);
     }
 }

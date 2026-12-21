@@ -19,12 +19,14 @@
 //! [winit]: https://docs.rs/winit
 
 mod input;
+mod normalized;
 mod window;
 
 pub use input::{InputEvent, MouseButton, ScrollDelta};
 pub use window::{WindowContext, to_physical};
 
 use dvr_core::{Error, Result, RuntimeConfig};
+use normalized::InputTranslator;
 use std::sync::Arc;
 use winit::application::ApplicationHandler;
 use winit::event::WindowEvent;
@@ -55,6 +57,13 @@ pub trait WindowDelegate {
         Ok(())
     }
 
+    /// A normalized, winit-free [`dvr_input::InputEvent`] (Milestone 4). Delivered alongside [`WindowDelegate::on_input`]
+    /// for the same window event, covering pointer, keyboard, modifiers, focus and cursor enter/leave — the
+    /// vocabulary the interaction engine speaks. Defaults to a no-op so pointer-only apps are unaffected.
+    fn on_normalized(&mut self, ctx: &WindowContext, event: dvr_input::InputEvent) -> Result<()> {
+        Ok(())
+    }
+
     /// Draw one frame. Call [`WindowContext::request_redraw`] to be scheduled again.
     fn on_draw(&mut self, ctx: &WindowContext) -> Result<()>;
 
@@ -69,6 +78,8 @@ struct Loop<'a> {
     window: Option<Arc<Window>>,
     ready: bool,
     delegate: &'a mut dyn WindowDelegate,
+    /// Adapts the winit event stream into `dvr-input`'s normalized vocabulary (tracks modifiers + last cursor).
+    translator: InputTranslator,
     /// A delegate or window-creation error, surfaced from [`run`] after the loop terminates.
     failure: Option<Error>,
 }
@@ -113,6 +124,14 @@ impl ApplicationHandler for Loop<'_> {
             return;
         }
         let ctx = WindowContext::new(win);
+        // Milestone-4 path first: deliver the normalized vocabulary (pointer/keyboard/focus/modifiers).
+        for nev in self.translator.translate(&event) {
+            if let Err(e) = self.delegate.on_normalized(&ctx, nev) {
+                self.failure = Some(e);
+                event_loop.exit();
+                return;
+            }
+        }
         let outcome = match &event {
             WindowEvent::Resized(_) => self.delegate.on_resize(&ctx),
             WindowEvent::ScaleFactorChanged { .. } => self.delegate.on_scale_factor(&ctx),
@@ -153,6 +172,7 @@ pub fn run(config: RuntimeConfig, delegate: &mut dyn WindowDelegate) -> Result<(
         window: None,
         ready: false,
         delegate,
+        translator: InputTranslator::new(),
         failure: None,
     };
     event_loop

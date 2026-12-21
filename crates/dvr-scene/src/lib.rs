@@ -40,6 +40,9 @@ pub mod tree;
 pub use dirty::DirtyFlags;
 pub use error::{SceneError, SceneResult};
 pub use id::NodeId;
-pub use node::{FontId, Node, NodeKind, ResourceId, Transform, VisualState};
+pub use node::{
+    FontId, HitTestPolicy, Interaction, Node, NodeKind, ResolvedGeom, ResourceId, Transform,
+    VisualState,
+};
 pub use snapshot::{Paint, SceneSnapshot, SnapshotNode};
 pub use tree::Scene;
