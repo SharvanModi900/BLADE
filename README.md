@@ -22,7 +22,8 @@ Three things exist on disk and you author one of them: the **definition** (one `
 ```powershell
 cd D:\UAR
 cargo build
-$e = ".\target\debug\uar.exe"        # every command here is written `& $e …` — the reason is §2
+Set-Alias uar (Resolve-Path .\target\debug\uar.exe).Path   # it cannot even be defined if cargo build did not produce the file
+(Get-Command uar).Definition; uar -V   # D:\UAR\target\debug\uar.exe — the path is what makes the name mean *this* build — then `uar 0.1.0` and the milestone line
 ```
 
 ### 1.2 Declare an application
@@ -31,27 +32,27 @@ $e = ".\target\debug\uar.exe"        # every command here is written `& $e …` 
 
 ### 1.3 Run it
 
-Nine commands: each line is what you type, with the line this build really printed beside it and its exit code after `→`. `cargo test --test cli the_readme_walkthrough` re-runs all nine against this binary and asserts every number, so this page cannot quietly drift from the code. A name is not authority until it matches the header — `--confirm` has to state the application the directory actually holds, and a wrong one costs no byte: the safety working, not a bug to route around.
+Nine commands: each line is what you type, with the line this build really printed beside it and its exit code after `→`. `cargo test --test cli the_readme_walkthrough` re-runs all nine against this binary and asserts every number, so this page cannot quietly drift from the code. The block declares only `$f` and `$s`; the name `uar` belongs to the window that ran §1.1, and a fresh one refuses loudly (`The term 'uar' is not recognized`) instead of quietly running some other `uar` off your PATH — which is also why §1.1 prints `(Get-Command uar).Definition`. The nine assume `$s` does not exist yet, and the block ends by erasing it, so the whole sequence is repeatable; against a store someone already wrote to, `open_account name=Rent` is refused `UAR051` because the name is `unique` — that is the claim holding, not the page being wrong. A name is not authority until it matches the header — `--confirm` has to state the application the directory actually holds, and a wrong one costs no byte: the safety working, not a bug to route around.
 
 ```powershell
 $f = "examples\ledger.uar"; $s = "data\ledger"
-& $e compile $f                                 # accepted: ledger (2 unit(s), 1 relation(s), 3 operation(s), 0 warning(s)) → exit 0
-& $e run $f open_account name=Rent --as keeper --state $s     # written 2 record(s) committed: read version 0, produced 1, 89 frame byte(s), 3 read fact(s) validated → exit 0
-& $e run $f post_entry account_name=Rent memo=flat amount=1200 --as keeper --state $s   # balance 1200; reactive 4 change(s) reached 1 answer(s), 0 cached answer(s) dropped
-& $e ui $f --state $s --view book               # grid 1 row(s) → #98943be865026e75:1  1200 → exit 0
-& $e run $f post_entry account_name=Rent memo=oops amount=9999999 --as keeper --state $s  # error[UAR018] operations.post_entry: TX.VERIFY: one entry is capped, so a typo is not a fortune → exit 1
-& $e run $f post_entry account_name=Rent memo=caps amount=5 --as reader --state $s    # error[UAR012] operations.post_entry: CAP.CHECK: the caller does not hold 'ledger.cap.keeper' → exit 1
-& $e ui $f --state $s --view book --press post --arg account_name=Rent --arg memo=power --arg amount=-80 --as keeper   # press 'post' → ledger.op.post_entry committed v2 → v3, 4 record(s), 166 byte(s), 1 answer(s) reached — one row reached, so one row repainted: 1120
-& $e memory $f --state $s                       # verified 'data\ledger' at version 3 (3 transaction(s), 10 record(s), 469 byte(s))
-& $e erase --state $s --confirm shop            # error[UAR034] store.erase: that store's identity is 0x1bff68526d8459df, `--confirm shop` means 0xf99e5117e30227ea → exit 1
-& $e erase --state $s --confirm ledger          # erased 'data\ledger' (0x1bff68526d8459df at 0.1.0): 469 byte(s) of journal, 1 checkpoint(s)
+uar compile $f                                 # accepted: ledger (2 unit(s), 1 relation(s), 3 operation(s), 0 warning(s)) → exit 0
+uar run $f open_account name=Rent --as keeper --state $s     # written 2 record(s) committed: read version 0, produced 1, 89 frame byte(s), 3 read fact(s) validated → exit 0
+uar run $f post_entry account_name=Rent memo=flat amount=1200 --as keeper --state $s   # balance 1200; reactive 4 change(s) reached 1 answer(s), 0 cached answer(s) dropped
+uar ui $f --state $s --view book               # grid 1 row(s) → #98943be865026e75:1  1200 → exit 0
+uar run $f post_entry account_name=Rent memo=oops amount=9999999 --as keeper --state $s  # error[UAR018] operations.post_entry: TX.VERIFY: one entry is capped, so a typo is not a fortune → exit 1
+uar run $f post_entry account_name=Rent memo=caps amount=5 --as reader --state $s    # error[UAR012] operations.post_entry: CAP.CHECK: the caller does not hold 'ledger.cap.keeper' → exit 1
+uar ui $f --state $s --view book --press post --arg account_name=Rent --arg memo=power --arg amount=-80 --as keeper   # press 'post' → ledger.op.post_entry committed v2 → v3, 4 record(s), 166 byte(s), 1 answer(s) reached — one row reached, so one row repainted: 1120
+uar memory $f --state $s                       # verified 'data\ledger' at version 3 (3 transaction(s), 10 record(s), 469 byte(s))
+uar erase --state $s --confirm shop            # error[UAR034] store.erase: that store's identity is 0x1bff68526d8459df, `--confirm shop` means 0xf99e5117e30227ea → exit 1
+uar erase --state $s --confirm ledger          # erased 'data\ledger' (0x1bff68526d8459df at 0.1.0): 469 byte(s) of journal, 1 checkpoint(s)
 ```
 
 ## 2. Coming from PowerShell
 
 Almost every "the docs are wrong" report on this project is one of these three.
 
-- **A variable holding a path is not a command:** prefix the call with the call operator. `& $e compile …` works; `$e compile …` fails with `Unexpected token 'compile' in expression or statement`.
+- **`uar` is a name this window has to be given:** §1.1 binds it to the binary `cargo build` just produced and prints what it resolved to, because an alias wins over PATH for the session. Close the window and the name is gone — `uar compile …` reports `The term 'uar' is not recognized as the name of a cmdlet, function, script file, or operable program`; re-run §1.1, the command you typed was never the problem. If you keep the path in a variable instead, a variable holding a path is not a command (`$e compile …` fails with `Unexpected token 'compile' in expression or statement`) so it needs the call operator, and an *unset* variable on the operator is refused as `The expression after '&' in a pipeline element produced an object that was not valid` — different from a path that leads nowhere, which says `The term '.\nope.exe' is not recognized`.
 - **`&&` does not exist in Windows PowerShell 5.1; use `;`**, and read `$LASTEXITCODE` *immediately* after the call — a pipe through `Select-Object` reports on the pipeline, not on `uar`.
 - **`→` and `—` arrive as `ΓåÆ` / `ΓÇö` in a default console** because the program writes UTF-8 and the console reads CP1252. Fix the session, not the program: `[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; chcp 65001 | Out-Null`. Nothing else about UAR is shell-specific — `cmd.exe`, PowerShell 7, Windows Terminal, Git Bash and Linux/macOS shells all work, and every example here is a plain command line.
 
@@ -180,7 +181,8 @@ Every refusal carries a code (`UARnnn`), a location spelled the way your documen
 
 | You see | It means |
 |---|---|
-| `Unexpected token 'compile' in expression or statement` | PowerShell needs `& $e …` — §2 |
+| `The term 'uar' is not recognized` | this window never ran §1.1, so the name does not exist yet; if a `uar` *is* found, `(Get-Command uar).Definition` proves whether it is this build — §2 |
+| `Unexpected token 'compile' in expression or statement` | a path held in a variable was typed without the call operator — §2 |
 | `ΓåÆ`, `ΓÇö` in output | console code page, not the program: `chcp 65001` — §2 |
 | `UAR101` / `UAR103`, `UAR402`, `UAR200`–`205`, `warning[UAR401]` | a key the surface format does not declare, one it requires, or a name in your document that nothing declares — nothing is ignored silently, and the message states which declaration. `UAR401` is a **warning** that a constraint is `severity: "warning"` (expected on `examples/shop.uar`): diagnostics are on stderr and the exit code did not change |
 | `UAR506` / `UAR507` / `UAR508` | a command with no `requires` is **warned** as `UAR501`, because any caller may then change state; a body writes or reads outside its declared `writes` / `reads` — declare it or stop doing it; or an operation declares writes and has no body |
@@ -272,7 +274,7 @@ main.rs → cli::run_from_env → cli/run.rs          parse a call, read args at
 
 **Which suite answers which question** (20 255 lines, 11 files): `cli.rs` (4 136) does the command line behave, including presses and erases; `compile.rs` (1 817) is a definition accepted or refused for the stated reason; `lifecycle.rs` (1 477) what does a directory claim, and may it be carried; `memory.rs` (2 086) does a log survive a kill, and does an index agree; `transaction.rs` (2 504) do two writers and a torn tail decide correctly; `dependency.rs` (2 545) did only the reached answers move; `execution.rs` (2 374) do both machines agree, and do the budgets stop work; `experience.rs` (1 054) is a frame laid out from identity and painted from answers; `image.rs` (814) and `optimize.rs` (337) is the image ordered, and does the optimizer retire work; `performance.rs` (1 111) what each phase actually costs, as counts not timings.
 
-**Learn it by breaking it** — every one of these was run: edit a copy of `examples\ledger.uar`, then `& $e compile <file>`. A body that `set`s a property the unit does not declare gives `UAR201 … unit 'ledger.unit.account' has no property 'nickname'`, located at `operations.open_account.body[1]`; dropping `unit:entry` from `post_entry`'s `writes` gives `UAR506` once per statement — the create and both sets — each naming its own `body[n]`; giving the `query` a `writes` list, or pointing the view's button at it, gives `UAR502` — *declares writes, so it is not read-only*, *an interaction must reach state through a command*; a key the format does not know gives `UAR101 <document>: unknown field 'garbage'`, refused rather than ignored; and renaming a property with no `migrations` step still compiles, while the *store* is refused at open (`UAR035`). Chapter 13 of the book walks a longer list of these, one edit at a time.
+**Learn it by breaking it** — every one of these was run: edit a copy of `examples\ledger.uar`, then `uar compile <file>`. A body that `set`s a property the unit does not declare gives `UAR201 … unit 'ledger.unit.account' has no property 'nickname'`, located at `operations.open_account.body[1]`; dropping `unit:entry` from `post_entry`'s `writes` gives `UAR506` once per statement — the create and both sets — each naming its own `body[n]`; giving the `query` a `writes` list, or pointing the view's button at it, gives `UAR502` — *declares writes, so it is not read-only*, *an interaction must reach state through a command*; a key the format does not know gives `UAR101 <document>: unknown field 'garbage'`, refused rather than ignored; and renaming a property with no `migrations` step still compiles, while the *store* is refused at open (`UAR035`). Chapter 13 of the book walks a longer list of these, one edit at a time.
 
 ## 14. Examples and fixtures
 
