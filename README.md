@@ -12,16 +12,16 @@ milestone 8/8: identity, types, IR, parser, semantic validation, an optimizing c
 
 | | |
 |---|---|
-| **Status** | milestone 8 of 8 — every subsystem in the design has a directory and a caller |
-| **Tests** | 724, 0 failing (463 unit, 261 integration). Sizes: 48 313 lines of `src`, 20 255 lines of `tests` |
+
 | **Dependencies** | two: `serde`, `serde_json`. No async runtime, no codegen, no build scripts |
 | **Toolchain** | Rust 2024 edition, `rust-version = 1.85`, stable only |
 | **Layout** | one directory per subsystem, one file per concern — the directories *are* the architecture |
 | **Specification** | [`docs/UAR_MASTER_PLAN.md`](docs/UAR_MASTER_PLAN.md) is authoritative — [where it came from](docs/UAR_MASTER_PLAN_PROVENANCE.md) |
-| **First time here** | [`book/LEARNER_BOOK.md`](book/LEARNER_BOOK.md) — *The Little UAR Book*: 18 short chapters, no jargon, and every line of output was really printed on this machine |
+| **First time here** | [`book/LEARNER_BOOK.md`](book/LEARNER_BOOK.md) — *The Little UAR Book*: 17 short chapters, no jargon, and every line of output was really printed on this machine |
 
 **Contents**
 
+0. [Why this exists](#0-why-this-exists)
 1. [Quickstart](#1-quickstart)
 2. [Coming from PowerShell](#2-coming-from-powershell)
 3. [Build it and check it](#3-build-it-and-check-it)
@@ -36,7 +36,38 @@ milestone 8/8: identity, types, IR, parser, semantic validation, an optimizing c
 12. [Limits, and what is deliberately not built](#12-limits-and-what-is-deliberately-not-built)
 13. [Learning this codebase](#13-learning-this-codebase)
 14. [Examples and fixtures](#14-examples-and-fixtures)
-15. [The project's own rules](#15-the-projects-own-rules)
+15. [The project's own rules](#15-the-projects-own-rules-so-your-change-is-accepted-first-time)
+
+---
+
+## 0. Why this exists
+
+**The premise.** The point of a runtime — and of AI — is to *end* repetitive work, not to hand the same repetition
+from a human to a machine and call it progress. Much of today's software does exactly that: predefined workflows,
+hand-written CRUD, configuration that mirrors the schema, a mapper between every pair of layers, a running total
+someone must remember to update. Type it yourself and it is drudgery; have a model regenerate it and it is the same
+drudgery faster, wrong in a new way, in every project, forever. Machine repetition is still repetition.
+
+The division this project wants is therefore not human-versus-computer but **intent-versus-plumbing**:
+
+| A person decides | The system handles |
+|---|---|
+| the problem, and what is worth building | the storage, the journal and the recovery |
+| the rules that matter, stated as intent | checking those rules on every write, and refusing |
+| the decisions that need judgement | recomputing everything a change reaches, and saying why |
+| what a screen means | which line of it has to be drawn again |
+
+That is why one `.uar` document declares units, relations, constraints, capabilities, operations and views together,
+and why a single runtime owns what five layers would otherwise re-implement per application: no frontend/backend
+boundary to keep in step by hand, no ORM, no migration runner, no cache you have to invalidate, no total that can
+drift from the rows it totals. DVR is the same argument applied to drawing: the definition says what a view *is*, and
+the runtime works out what changed. Neither half asks you to write the repetitive part again.
+
+**What this is deliberately not.** Not an AI wrapper, not an automation tool, not a framework, not a low-code
+builder — all of those still expect the repetitive part to be written, by a person or by a model, one app at a time.
+UAR tries to delete it. Whether that deletion is possible at the scope claimed here is an open question, so this
+README keeps answers and evidence apart: §12 says what is knowingly not built, and every number in this file came
+from running a command rather than from an estimate.
 
 ---
 
@@ -656,12 +687,12 @@ The rules that make this coherent, each enforced somewhere:
 | what a definition may say | [`src/definition/surface.rs`](src/definition/surface.rs), [`src/definition/statement.rs`](src/definition/statement.rs) |
 | why an operation may not touch X | [`src/compiler/check/`](src/compiler/check) (`bodies.rs`, `operations.rs`, `resolution.rs`, `migrations.rs`) |
 | what a body costs | [`src/compiler/image/plan.rs`](src/compiler/image/plan.rs) |
-| how two machines agree | [`src/execution/interp.rs`](src/execution/interp.rs), [`vm.rs`](src/execution/vm.rs), [`call.rs`](src/execution/call.rs), [`host.rs`](src/execution/host.rs) |
-| how a log recovers | [`src/memory/journal.rs`](src/memory/journal.rs), [`snapshot.rs`](src/memory/snapshot.rs), [`src/transaction/tx.rs`](src/transaction/tx.rs) |
-| why only one row repainted | [`src/dependency/schedule.rs`](src/dependency/schedule.rs), [`cache.rs`](src/dependency/cache.rs) |
+| how two machines agree | [`src/execution/interp.rs`](src/execution/interp.rs), [`vm.rs`](src/execution/vm.rs), [`call/`](src/execution/call/mod.rs), [`host.rs`](src/execution/host.rs) |
+| how a log recovers | [`src/memory/journal/`](src/memory/journal/mod.rs), [`snapshot.rs`](src/memory/snapshot.rs), [`src/transaction/tx/`](src/transaction/tx/mod.rs) |
+| why only one row repainted | [`src/dependency/schedule/`](src/dependency/schedule/mod.rs), [`cache.rs`](src/dependency/cache.rs) |
 | how a frame is laid out | [`src/experience/tree.rs`](src/experience/tree.rs), [`layout.rs`](src/experience/layout.rs) |
 | what a directory is | [`src/lifecycle/startup.rs`](src/lifecycle/startup.rs), [`activation.rs`](src/lifecycle/activation.rs), [`migrate.rs`](src/lifecycle/migrate.rs), [`shutdown.rs`](src/lifecycle/shutdown.rs) |
-| how the CLI decides 0/1/2 | [`src/cli/mod.rs`](src/cli/mod.rs), [`run.rs`](src/cli/run.rs), [`ui.rs`](src/cli/ui.rs) |
+| how the CLI decides 0/1/2 | [`src/cli/mod.rs`](src/cli/mod.rs), [`run/`](src/cli/run/mod.rs), [`ui.rs`](src/cli/ui.rs) |
 
 Also generated: `cargo doc --open` — the same content, hyperlinked, plus every module's own reasoning. Crate docs
 must build under `RUSTDOCFLAGS="-D warnings"`, so intra-doc links are checked by CI-as-build.

@@ -47,10 +47,12 @@ change it, and a screen. Then you spend your life gluing them. UAR says: describ
 the program (`uar.exe`) does the rest. That file ends in `.uar` and is plain text in JSON — the format that looks
 like a shopping list inside curly braces. You can open it in Notepad.
 
-Think of a **paper form for a club**: what counts as a member, what a subscription is, that a member may hold
-many, that none may exceed a million rupees, that only the treasurer may take money, and what the noticeboard
-looks like. Hand the form to the club and the club follows it exactly, forever, and remembers everything. `uar`
-is that club; your `.uar` file is the form.
+**Why this exists at all.** AI was supposed to make that repetitive work go away, and it did away with the *typing* —
+not the repetition. Open almost anything AI has written and the same three hundred lines are there again: create,
+read, update, delete; a null check; a length check; a running total that is updated and then hoped to match; a screen
+showing a number nobody re-checked. AI types that faster than anyone, and still gets it wrong in a new way each time,
+because typing the glue again is not understanding the glue. So `uar` keeps the glue and you keep the description:
+one file per app, instead of the same code in every file of every app, forever.
 
 **The three things on your disk.**
 
@@ -202,9 +204,10 @@ and you will see `4`, `5`, `6`…, which is the journal remembering you. To star
 
 ## 4. The one file you write
 
-A `.uar` file has eight blocks, and seven of them are nouns and verbs:
+A `.uar` file has eight blocks, and seven of them are nouns and verbs. Think of **a paper form at a club** — what
+counts as a member, what a subscription is, who may take money, what the noticeboard shows:
 
-| Block | In plain words | Club-form analogy |
+| Block | In plain words | On that form |
 |---|---|---|
 | `format`, `app` | "this is a UAR file, and here is its name" | the heading of the form |
 | `units` | the **kinds of thing** you keep | "what counts as a Member" |
@@ -571,8 +574,8 @@ Watering adds two lines that explain the total moving. Chapter 7's drink had:
   because    derived 'plants.prop.plant.total_ml' for plant #1 because a link of 'plants.rel.waters' (plant #1 -> drink #1), reached over 'plants.rel.waters'
 ```
 
-and chapter 12's `memory` report promises the same about the file itself: *derived entries are rebuilt from the
-state, never read from a file*.
+and chapter 12's `memory` report promises the same about the file itself, outright: `derived 14 entr(ies) rebuilt
+from the state, never read from a file`.
 
 Three rules: a derived property is **never written by a body** (`set` on one is refused at compile time); a derived
 rule may follow a **relation** (`sum(waters.ml)`) or read the **same row** (`stock - reserved`, the shop's
@@ -582,7 +585,7 @@ rule may follow a **relation** (`sum(waters.ml)`) or read the **same row** (`sto
 **Try it.** Paint the shelf (`& $e ui $p --state $s --view shelf`): two rows, `550` and `0`, and one watering moves
 only one of them. Then open `data\plants\state.uamj` in an editor — you will find `Monstera` (text is kept as text)
 and not `550`. Do not over-read that: the journal is **binary**, so even the stored `300` is not three characters.
-The real proof is chapter 12's `derived 14 entr(ies) rebuilt from the state, never read from a file`.
+The proof is the line above, which `memory` states outright for the whole file.
 
 ---
 
@@ -721,13 +724,14 @@ error[UAR012] operations.add_plant: CAP.CHECK: the caller does not hold 'plants.
 ```
 
 `looker` holds exactly one operation (`list_plants`), so `add_plant` refuses **before the body runs** — it did not
-create a fern and then delete it; it never started. Three habits: `--as` is **repeatable** (`--as looker --as
-caretaker` holds both, and leaving it out means you hold *nothing*, so any gated operation refuses); painting a
-frame invokes nothing, so `--as` on a plain `ui` is refused with `uar: --as and --arg need --press: painting a
-frame invokes no operation` (exit `2`) — an option that would do nothing is a lie about what ran, and this project
-refuses to tell one; and the shop shows the useful shape, where `shopper` looks, `clerk` sells and restocks and
-`owner` adds products: three job titles, three capability lists, no permission code. Permission rules therefore sit
-in the definition, where you can read them all at once, instead of scattered through the places that change data.
+create a fern and then delete it; it never started. Two habits follow. `--as` is **repeatable**: `--as looker --as
+caretaker` holds both, and leaving it out means you hold *nothing*, so any gated operation refuses.
+
+Painting a frame invokes nothing, so `--as` on a plain `ui` is refused with `uar: --as and --arg need --press:
+painting a frame invokes no operation` (exit `2`) — an option that would do nothing is a lie about what ran. And the
+shop shows the useful shape: `shopper` looks, `clerk` sells and restocks, `owner` adds products — three job titles,
+three capability lists, no permission code. Permission rules therefore sit in the definition, where you can read
+them all at once, instead of scattered through the places that change data.
 
 **Try it.** Add a fourth capability, `waterer`, holding only `give_drink`. Water a plant `--as waterer`, then
 try to `add_plant --as waterer`. You have built "a volunteer may water but may not adopt" without writing any

@@ -61,12 +61,12 @@ describe all four in one file, and the program (`uar.exe`) does the rest.
 That description file has the ending `.uar`. It is plain text in JSON — the format that looks like a shopping
 list inside curly braces. You can open it in Notepad.
 
-Think of a **paper form for a club**. On the form you write: what a member is, what a subscription is, that a
-member can hold many subscriptions, that no subscription may be over a million rupees, that only the treasurer
-may take money, and what the noticeboard looks like. Then you hand the form to the club, and the club follows
-it exactly, forever, and remembers everything.
-
-`uar` is that club. Your `.uar` file is the form.
+**Why this exists at all.** AI was supposed to make that repetitive work go away, and it did away with the *typing* —
+not the repetition. Open almost anything AI has written and the same three hundred lines are there again: create,
+read, update, delete; a null check; a length check; a running total that is updated and then hoped to match; a screen
+showing a number nobody re-checked. AI types that faster than anyone, and still gets it wrong in a new way each time,
+because typing the glue again is not understanding the glue. So `uar` keeps the glue and you keep the description:
+one file per app, instead of the same code in every file of every app, forever.
 
 **The three things on your disk.**
 
@@ -249,9 +249,10 @@ is a *new* event rather than an edit of the old one. History is never rewritten 
 ## 4. The one file you write
 
 **The idea.** A `.uar` file has eight blocks. Seven of them are just nouns and verbs. You will meet them in the
-order you actually need them.
+order you actually need them. Think of **a paper form at a club** — what counts as a member, what a subscription is,
+who may take money, what the noticeboard shows:
 
-| Block | In plain words | Club-form analogy |
+| Block | In plain words | On that form |
 |---|---|---|
 | `format`, `app` | "this is a UAR file, and here is its name" | the heading of the form |
 | `units` | the **kinds of thing** you keep | "what counts as a Member" |
