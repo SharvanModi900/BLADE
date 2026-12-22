@@ -18,6 +18,7 @@ milestone 8/8: identity, types, IR, parser, semantic validation, an optimizing c
 | **Toolchain** | Rust 2024 edition, `rust-version = 1.85`, stable only |
 | **Layout** | one directory per subsystem, one file per concern — the directories *are* the architecture |
 | **Specification** | [`docs/UAR_MASTER_PLAN.md`](docs/UAR_MASTER_PLAN.md) is authoritative — [where it came from](docs/UAR_MASTER_PLAN_PROVENANCE.md) |
+| **First time here** | [`book/LEARNER_BOOK.md`](book/LEARNER_BOOK.md) — *The Little UAR Book*: 18 short chapters, no jargon, and every line of output was really printed on this machine |
 
 **Contents**
 
@@ -40,6 +41,9 @@ milestone 8/8: identity, types, IR, parser, semantic validation, an optimizing c
 ---
 
 ## 1. Quickstart
+
+If you have never run UAR before, [`book/LEARNER_BOOK.md`](book/LEARNER_BOOK.md) walks this ground one command at
+a time and shows the answers. This section is the condensed version for someone who just wants the shape.
 
 Three things matter here, and you author only one of them:
 
@@ -748,6 +752,9 @@ section disagree, the crate doc is closer to the code.
 
 ## 13. Learning this codebase
 
+This section is for reading the *source*. To read the *product* first, with nothing assumed, use
+[`book/LEARNER_BOOK.md`](book/LEARNER_BOOK.md).
+
 Sizes below are non-blank lines, counted from this tree, so you can budget a reading session.
 
 | Directory | Lines | Files | Read it for |
@@ -816,6 +823,7 @@ says, then `& $e compile <file>`, and this is what the engine printed.
 | Path | What it teaches |
 |---|---|
 | [`examples/ledger.uar`](examples/ledger.uar) | the §1 application: two units, one derived total, one capped constraint, three bodies and a pressable button — the smallest document that exercises every engine |
+| [`book/plants.uar`](book/plants.uar) | the app *The Little UAR Book* builds chapter by chapter: two units, `sum(waters.ml)` as the derived total, a unique name, a precondition, two capabilities and one list view with a button |
 | [`examples/shop.uar`](examples/shop.uar) | the whole language: a unique author-supplied identity, a property derived along a relation, an `n:n` relation carrying attributes, constraints of both severities, three capabilities, two views and five bodies — including the `refuse` that protects inventory |
 | [`examples/shop_v2.uar`](examples/shop_v2.uar) | the same shop one schema step later, with a declared rename |
 | [`tests/fixtures/valid.uar`](tests/fixtures/valid.uar) | the smallest document that compiles (1 unit, 2 properties) — start a new app from this |

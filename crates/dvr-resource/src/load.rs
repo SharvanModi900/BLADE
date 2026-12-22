@@ -865,11 +865,12 @@ mod tests {
             .request_memory(id(0), ResourceKind::Image, png(512, 512))
             .unwrap();
         assert!(loader.cancel(id(0)));
-        let mut spins = 0;
-        while loader.pending() > 0 && spins < 200_000 {
+        // Bounded by the clock rather than a spin count: what is being waited for is a real 512×512 decode, so a
+        // spin budget would measure how loaded this machine happens to be instead of whether cancellation works.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while loader.pending() > 0 && std::time::Instant::now() < deadline {
             loader.take_completions();
-            spins += 1;
-            std::thread::yield_now();
+            std::thread::sleep(std::time::Duration::from_micros(200));
         }
         assert_eq!(loader.pending(), 0, "the worker finished and discarded");
         assert!(
@@ -906,25 +907,32 @@ mod tests {
         loader
             .request_memory(id(0), ResourceKind::Image, png(256, 256))
             .unwrap();
+        let mut accepted = 1usize; // the request above, which the queue took unconditionally
+        let mut next_slot = 1u32;
         let mut refused = false;
         for _ in 0..100_000 {
-            match loader.request_memory(id(1), ResourceKind::Image, png(4, 4)) {
-                Ok(()) => std::thread::yield_now(),
+            match loader.request_memory(id(next_slot), ResourceKind::Image, png(4, 4)) {
+                Ok(()) => {
+                    accepted += 1;
+                    next_slot += 1;
+                    std::thread::yield_now();
+                }
                 Err(ResourceError::QueueFull { capacity }) => {
                     assert_eq!(capacity, 1);
                     refused = true;
-                    break;
                 }
                 Err(other) => panic!("unexpected refusal: {other}"),
             }
         }
         assert!(refused, "the bounded queue refused instead of growing");
-        let done = drain(&mut loader, 2);
+        // `accepted` is what the engine actually took, so the count below is a fact about the queue rather than a
+        // guess about how fast this machine decodes: everything admitted must come back, and nothing else can.
+        let done = drain(&mut loader, accepted);
         assert!(
             done.iter().all(|o| matches!(o, LoadOutcome::Loaded(_))),
             "everything that was accepted still decoded"
         );
-        assert!(done.len() >= 2, "{} completions", done.len());
+        assert_eq!(done.len(), accepted, "{accepted} request(s) were accepted");
     }
 
     #[test]

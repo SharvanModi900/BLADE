@@ -1,0 +1,116 @@
+{
+  "format": "uar/1",
+  "app": { "name": "plants", "version": "0.1.0" },
+
+  "units": [
+    {
+      "name": "plant",
+      "title": "name",
+      "properties": [
+        { "name": "name", "type": "text(40)", "required": true, "unique": true },
+        { "name": "total_ml", "type": "int", "derived": "sum(waters.ml)",
+          "doc": "Never stored. It is the water every drink on the shelf adds up to." }
+      ]
+    },
+    {
+      "name": "drink",
+      "title": "day",
+      "properties": [
+        { "name": "day", "type": "text(16)", "required": true },
+        { "name": "ml", "type": "int", "required": true }
+      ]
+    }
+  ],
+
+  "relations": [
+    {
+      "name": "waters",
+      "from": "plant",
+      "to": "drink",
+      "cardinality": "1:n",
+      "on_delete": "cascade",
+      "on_delete_inverse": "restrict"
+    }
+  ],
+
+  "constraints": [
+    {
+      "name": "one_drink_is_sane",
+      "on": "unit:drink",
+      "check": "ml <= 5000",
+      "message": "a plant cannot drink five litres in one go",
+      "severity": "error"
+    }
+  ],
+
+  "capabilities": [
+    { "name": "looker", "operations": ["list_plants"] },
+    { "name": "caretaker", "operations": ["list_plants", "add_plant", "give_drink"] }
+  ],
+
+  "operations": [
+    {
+      "name": "list_plants",
+      "mode": "query",
+      "requires": "looker",
+      "reads": ["unit:plant"],
+      "outputs": [
+        { "name": "name", "type": "text(40)" },
+        { "name": "total_ml", "type": "int" }
+      ],
+      "idempotent": true
+    },
+    {
+      "name": "add_plant",
+      "mode": "command",
+      "requires": "caretaker",
+      "writes": ["unit:plant"],
+      "inputs": [{ "name": "name", "type": "text(40)", "required": true }],
+      "outputs": [{ "name": "name", "type": "text(40)" }],
+      "precondition": "len(name) >= 1",
+      "idempotent": false,
+      "body": [
+        { "create": "plant", "as": "p" },
+        { "set": "p.name", "to": "name" },
+        { "return": ["p.name"] }
+      ]
+    },
+    {
+      "name": "give_drink",
+      "mode": "command",
+      "requires": "caretaker",
+      "reads": ["unit:plant", "unit:drink", "rel:waters"],
+      "writes": ["unit:drink", "rel:waters"],
+      "inputs": [
+        { "name": "plant_name", "type": "text(40)", "required": true },
+        { "name": "day", "type": "text(16)", "required": true },
+        { "name": "ml", "type": "int", "required": true }
+      ],
+      "outputs": [{ "name": "total_ml", "type": "int" }],
+      "precondition": "len(day) >= 1",
+      "idempotent": false,
+      "body": [
+        { "find": "plant", "as": "p", "where": "p.name == plant_name" },
+        { "create": "drink", "as": "d" },
+        { "set": "d.day", "to": "day" },
+        { "set": "d.ml", "to": "ml" },
+        { "link": "waters", "from": "p", "to": "d" },
+        { "return": ["p.total_ml"] }
+      ]
+    }
+  ],
+
+  "views": [
+    {
+      "name": "shelf",
+      "unit": "plant",
+      "kind": "list",
+      "elements": [
+        { "kind": "heading", "name": "title", "label": "The shelf" },
+        { "kind": "table", "name": "grid", "bind": "plant" },
+        { "kind": "status", "name": "watered", "bind": "total_ml" },
+        { "kind": "button", "name": "water", "label": "Give a drink", "operation": "give_drink" }
+      ]
+    }
+  ]
+}

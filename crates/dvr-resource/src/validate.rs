@@ -66,7 +66,7 @@ impl ImageFormat {
 
 /// Ceilings applied to every asset before it is admitted to the CPU asset store.
 ///
-/// The defaults are generous for an application and hostile-asset-proof: 4 Mi pixels (16 MiB RGBA) is larger
+/// The defaults are generous for an application and hostile-asset-proof: 16 Mi pixels (64 MiB RGBA) is larger
 /// than any UI asset in the existing demos, while still being far below what a 60 000×60 000 PNG header would
 /// happily ask the decoder to reserve.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
