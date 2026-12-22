@@ -1,10 +1,41 @@
 # UAR — Unified Application Runtime
 
-## Why this exists
+## What if we stopped building software the way we always have?
 
-For fifty years every application has re-written the same mechanics by hand: create, read, update, delete; a null check and a length check; a running total that is updated and then hoped to match; a screen showing a number nobody re-checked. None of that is the application — it is the *plumbing* of one, and it gets written badly and differently each time, then maintained forever. AI made the typing faster, not the repetition smaller: open almost anything AI has written and the same three hundred lines are there again, wrong in a new way each time, because retyping the glue is not understanding the glue.
+For decades, building software has meant doing the same things repeatedly. Every new application needs a way to store information, update it, check whether something is valid, calculate totals, control who can change things, and show the results on a screen. We do this again and again — different developers, different programming languages, different frameworks, different applications — but underneath, much of the work is exactly the same. We have become so accustomed to this repetition that we rarely question it.
 
-So UAR writes the plumbing once, in one runtime, and makes an application a **declaration**: one JSON document states the data, its rules, who may change it, what operations exist and what the screens show, and the same engines — identity, IR, optimizing compiler, typed VM, journal, dependency graph, renderer, lifecycle — run every application ever declared on them. Nothing is generated, so nothing can drift from the description: no migration runner, no schema file, no cache invalidation, no server, one process, one executable. **The definition is the application** — and this page exists to show what that costs and what it buys, with §1 proving it in nine commands you can paste.
+Then AI arrived. We expected AI to change the way we build software. Instead, much of what we are doing is using AI to write the same repetitive code faster. The code gets written more quickly, but the underlying problem remains. **We are making repetition faster instead of eliminating it.**
+
+### I started asking a different question
+
+What if we didn't have to rebuild the same foundations every time we wanted to create an application? What if the things that every application needs could already exist, ready to work together? What if creating an application was more about describing what we want, rather than repeatedly writing all the machinery needed to make it work? This is the thinking behind UAR.
+
+### Introducing UAR
+
+UAR stands for **Unified Application Runtime**. The idea is simple: instead of building the same application foundations over and over, build those foundations once and let applications describe what they need. An application should not need to repeatedly explain how basic things work. It should be able to describe:
+
+- What information it needs.
+- How that information is connected.
+- What rules must always be followed.
+- Who is allowed to make changes.
+- What actions people can perform.
+- What people should see on the screen.
+
+UAR takes that description and makes the application work through one unified environment. The description is not just documentation about the application. **The description is the application.**
+
+### Why does this matter?
+
+Think about how we build software today. A simple business application might need customer records, products, orders, prices, stock calculations, permissions, validation, and screens. Developers repeatedly build and maintain the connections between all these things. When one part changes, another part may need updating. When the application grows, more complexity appears. UAR explores a different approach: the application describes its information and rules in one place, and the runtime takes responsibility for making those parts work together. The intention is to reduce the amount of repetitive work required to create and maintain software.
+
+### This is not another framework
+
+UAR is not an attempt to create another collection of libraries that developers must learn, connect and maintain. It is an attempt to rethink the foundation on which applications operate. The goal is to bring the responsibilities of an application together instead of making developers repeatedly assemble the same pieces. This is also why UAR has its own rendering direction through DVR — [`dvr-core`](crates/dvr-core), [`dvr-window`](crates/dvr-window), [`dvr-scene`](crates/dvr-scene), [`dvr-layout`](crates/dvr-layout), [`dvr-render`](crates/dvr-render), [`dvr-input`](crates/dvr-input), [`dvr-interaction`](crates/dvr-interaction) and [`dvr-resource`](crates/dvr-resource): the way an application works and the way people interact with it should be part of a coherent system.
+
+### A different way forward
+
+I don't believe the future of computing should be measured only by how quickly we can write code. It should also be measured by how much unnecessary work we can remove. AI can help us write software faster. But we should also question why we keep asking humans and machines to repeat the same engineering work. UAR is my attempt to explore that question.
+
+**Build the foundation once. Describe what you want. Let the system take care of the repetition.** That is the direction I want to explore, and the rest of this page is what makes it checkable instead of a claim: §1 runs it in nine commands, §3 is the gate, §5 is what a description may say, §7 is what the runtime owns, §8 is what a refusal means.
 
 | | |
 |---|---|
@@ -12,7 +43,7 @@ So UAR writes the plumbing once, in one runtime, and makes an application a **de
 | **First time here** | [`book/LEARNER_BOOK.md`](book/LEARNER_BOOK.md) — *The Little UAR Book*: 17 short chapters, no jargon, every line of output really printed on this machine |
 | **Dependencies** | two: `serde`, `serde_json`. No async runtime, no codegen, no build scripts. **Toolchain:** Rust 2024 edition, `rust-version = 1.85`, stable only. **Layout:** one directory per subsystem, one file per concern — the directories *are* the architecture |
 | **Specification** | [`docs/UAR_MASTER_PLAN.md`](docs/UAR_MASTER_PLAN.md) is authoritative — [where it came from](docs/UAR_MASTER_PLAN_PROVENANCE.md) |
-| **Sections** | why · 1 quickstart · 2 PowerShell · 3 build and check · 4 commands · 5 the document · 6 expressions · 7 state on disk · 8 diagnostics · 9 troubleshooting · 10 architecture · 11 embedding · 12 limits · 13 learning this codebase · 14 examples · 15 project rules |
+| **Sections** | the vision · 1 quickstart · 2 PowerShell · 3 build and check · 4 commands · 5 the document · 6 expressions · 7 state on disk · 8 diagnostics · 9 troubleshooting · 10 architecture · 11 embedding · 12 limits · 13 learning this codebase · 14 examples · 15 project rules |
 
 ## 1. Quickstart
 
