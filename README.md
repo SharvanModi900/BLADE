@@ -1,17 +1,18 @@
 # UAR — Unified Application Runtime
 
-One application model, one process, one executable. You declare an application in a single JSON document — its data,
-its rules, its permissions, its operations and its screens — and `uar` compiles it, runs it, journals it durably and
-paints it in your terminal. There is no generated code, no migration runner, no schema file and no server:
-**the definition is the application**, and the runtime owns everything below it.
+## Why this exists
+
+For fifty years every application has re-written the same mechanics by hand: create, read, update, delete; a null check and a length check; a running total that is updated and then hoped to match; a screen showing a number nobody re-checked. None of that is the application — it is the *plumbing* of one, and it gets written badly and differently each time, then maintained forever. AI made the typing faster, not the repetition smaller: open almost anything AI has written and the same three hundred lines are there again, wrong in a new way each time, because retyping the glue is not understanding the glue.
+
+So UAR writes the plumbing once, in one runtime, and makes an application a **declaration**: one JSON document states the data, its rules, who may change it, what operations exist and what the screens show, and the same engines — identity, IR, optimizing compiler, typed VM, journal, dependency graph, renderer, lifecycle — run every application ever declared on them. Nothing is generated, so nothing can drift from the description: no migration runner, no schema file, no cache invalidation, no server, one process, one executable. **The definition is the application** — and this page exists to show what that costs and what it buys, with §1 proving it in nine commands you can paste.
 
 | | |
 |---|---|
-| **Status** | `cargo run -- status` prints *milestone 8/8: identity, types, IR, parser, semantic validation, an optimizing compiler, execution image, …* |
+| **Status** | `uar status` prints *milestone 8/8: identity, types, IR, parser, semantic validation, an optimizing compiler, execution image, …* — §1.1 defines that name |
 | **First time here** | [`book/LEARNER_BOOK.md`](book/LEARNER_BOOK.md) — *The Little UAR Book*: 17 short chapters, no jargon, every line of output really printed on this machine |
 | **Dependencies** | two: `serde`, `serde_json`. No async runtime, no codegen, no build scripts. **Toolchain:** Rust 2024 edition, `rust-version = 1.85`, stable only. **Layout:** one directory per subsystem, one file per concern — the directories *are* the architecture |
 | **Specification** | [`docs/UAR_MASTER_PLAN.md`](docs/UAR_MASTER_PLAN.md) is authoritative — [where it came from](docs/UAR_MASTER_PLAN_PROVENANCE.md) |
-| **Sections** | 1 quickstart · 2 PowerShell · 3 build and check · 4 commands · 5 the document · 6 expressions · 7 state on disk · 8 diagnostics · 9 troubleshooting · 10 architecture · 11 embedding · 12 limits · 13 learning this codebase · 14 examples · 15 project rules |
+| **Sections** | why · 1 quickstart · 2 PowerShell · 3 build and check · 4 commands · 5 the document · 6 expressions · 7 state on disk · 8 diagnostics · 9 troubleshooting · 10 architecture · 11 embedding · 12 limits · 13 learning this codebase · 14 examples · 15 project rules |
 
 ## 1. Quickstart
 
