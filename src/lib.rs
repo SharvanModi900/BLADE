@@ -21,7 +21,7 @@
 //! | [`execution`] | Execution Engine: ISA interpreter, bytecode VM, limits, recovery | 3, 5 (transcript), 6 (write set), 7 (presentation), 8 (the instructions a body needs) |
 //! | [`memory`] | Memory Engine: object, relationship, journal, snapshot | 4, 5 (expected version), 6 (derived answers), 8 (`Executed`, `Upgraded`, retention) |
 //! | [`transaction`] | Transaction Engine: read/write sets, atomic commit | 5, 8 (idempotency keys decided by the file) |
-//! | [`experience`] | Experience Engine: UI tree, bindings, terminal renderer | 7, 8 (a button names the operation it invokes) |
+//! | [`experience`] | Experience Engine: UI tree, bindings, terminal renderer, report tables | 7, 8 (a button names the operation it invokes) |
 //! | [`lifecycle`] | Lifecycle and Safety Engine: startup verdicts, activation brackets, shutdown, retention | 8 |
 //! | [`cli`] | the command line: the first face of every engine above | 1, 3, 4, 5, 8 (`--key`, `--no-optimize`, `--press`, `erase`, `--keep`) |
 //!

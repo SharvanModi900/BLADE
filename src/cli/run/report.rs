@@ -12,7 +12,7 @@ use crate::cli::Code;
 use crate::cli::emit;
 use crate::execution::Outcome;
 use crate::execution::Trap;
-use crate::experience::paint;
+use crate::experience::{Table, paint};
 use crate::memory::Answer;
 use crate::memory::Store;
 use crate::transaction::Failure;
@@ -247,12 +247,23 @@ pub(super) fn report(
         }
         println!("  {name:<width$}  {values}", width = width);
     }
-    for repaint in &outcome.rendered {
+    if !outcome.rendered.is_empty() {
+        // One `repaints` label for the block instead of one per binding: what a write reached repeats the same two
+        // fields down a page, so they read as columns and a person scans the values instead of re-reading the word
+        // `repaint` on every line. The table nests under the label the way the audit's history does, so a report is
+        // labelled sections rather than a wall of repeated prefixes.
         println!(
-            "  repaint    {}: {}",
-            short(ir.symbol_path(repaint.element)),
-            paint::shows(repaint)
+            "  repaints   {} binding(s) this write reached:",
+            outcome.rendered.len()
         );
+        let mut reached = Table::new(&["binding", "value"], &[false, false]);
+        for repaint in &outcome.rendered {
+            let shows = paint::shows(repaint);
+            reached.push(&[short(ir.symbol_path(repaint.element)), &shows]);
+        }
+        for line in reached.draw("    ", None) {
+            println!("{line}");
+        }
     }
     for (constraint, detail) in &outcome.violations {
         // Warning-severity rules do not fail the call, so they must not be invisible either: the

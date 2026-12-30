@@ -1719,8 +1719,15 @@ fn a_committed_transaction_is_the_next_process_present() {
         "got {:?}",
         said.out
     );
+    // The chain is columns rather than a repeated sentence, so the assertion is about the columns: a version sits
+    // directly above the one it claims it read from, which is the arithmetic the block exists to make visible.
     assert!(
-        said.out.contains("      v2 (read from v1)"),
+        said.out.contains("    version  read  record"),
+        "got {:?}",
+        said.out
+    );
+    assert!(
+        said.out.contains("         v2    v1  "),
         "got {:?}",
         said.out
     );

@@ -144,7 +144,9 @@ accepted: ledger (2 unit(s), 1 relation(s), 3 operation(s), 0 warning(s))
 ```text
 executed  post_entry  on ledger 0.1.0  via interpreter
   balance  1120
-  repaint    total: 1120
+  repaints   1 binding(s) this write reached:
+    binding  value
+    total    1120
   cost       64 step(s), depth 2, 18 row(s), 1 recompute, 1 verify, 0 answered
   state      3 object(s), 2 link(s)
   memory     version 3, 3 transaction(s), 469 byte(s) in 'data\bk_ledger'
@@ -460,7 +462,9 @@ The third one printed this, in full:
 ```text
 executed  give_drink  on plants 0.1.0  via interpreter
   total_ml  300
-  repaint    watered: 300
+  repaints   1 binding(s) this write reached:
+    binding  value
+    watered  300
   cost       61 step(s), depth 2, 11 row(s), 1 recompute, 1 verify, 0 answered
   state      3 object(s), 1 link(s)
   lifecycle  current  (abort restores a clone, 2 checkpoint(s) kept, orderly shutdown required: false)
@@ -523,7 +527,7 @@ Here is chapter 6's report with a plain-English label on each line.
 |---|---|
 | `executed give_drink … via interpreter` | the verb ran. The other words you will see are `refused` (the app said no), `replayed` (chapter 12) and `executed, not durable` (chapter 9). `via interpreter` / `via bytecode` names which of the two machines ran it — same answers; `--engine` picks |
 | `total_ml 300` | the operation's declared **output**, from its `{ "return": [...] }` |
-| `repaint watered: 300` | which piece of the screen has to be drawn again. Only the pieces that actually moved |
+| `repaints` with one row per binding (`watered 300`) | which pieces of the screen have to be drawn again, as a table: the binding, then the value it now shows. Only the pieces that actually moved |
 | `cost 61 step(s), depth 2, 11 row(s), 1 recompute, 1 verify, 0 answered` | work done, as **counts, not seconds**. `steps` = instructions retired; `depth` = how far one read nested into another derivation; `recompute` = derived answers recalculated; `verify` = rules checked |
 | `state 3 object(s), 1 link(s)` | the whole app right now: 3 things (2 plants + 1 drink) and 1 connection |
 | `lifecycle current (…)` | what the folder `data\plants` *is*: `fresh` (just created), `current` (this build, this definition, this schema), `migrated` (carried across a declared schema change) or `refused` |
@@ -919,28 +923,24 @@ verified  'data\plants' at version 5 (5 transaction(s), 16 record(s), 724 byte(s
   recovered  checkpoint data\plants\snapshot-000000000005.uam at version 5, then 0 transaction(s) / 0 record(s)
   isolation  5 transaction(s), each naming the version it read from, with no gap in the chain
   derived    14 entr(ies) rebuilt from the state, never read from a file, and the whole-journal replay produces the same state
-  history    the last 5 transaction(s):
-      v1 (read from v0)
-        create plant-1
-        set plant-1.name = Monstera
-      v2 (read from v1)
-        create plant-2
-        set plant-2.name = Basil
-      v3 (read from v2)
-        create drink-1
-        set drink-1.day = mon
-        set drink-1.ml = 300
-        link plant-1-waters->drink-1
-      v4 (read from v3)
-        create drink-2
-        set drink-2.day = tue
-        set drink-2.ml = 250
-        link plant-1-waters->drink-2
-      v5 (read from v4)
-        create drink-3
-        set drink-3.day = tue
-        set drink-3.ml = 60
-        link plant-2-waters->drink-3
+  history    the last 5 transaction(s), one row per record:
+    version  read  record
+         v1    v0  create plant-1
+         v1    v0  set plant-1.name = Monstera
+         v2    v1  create plant-2
+         v2    v1  set plant-2.name = Basil
+         v3    v2  create drink-1
+         v3    v2  set drink-1.day = mon
+         v3    v2  set drink-1.ml = 300
+         v3    v2  link plant-1-waters->drink-1
+         v4    v3  create drink-2
+         v4    v3  set drink-2.day = tue
+         v4    v3  set drink-2.ml = 250
+         v4    v3  link plant-1-waters->drink-2
+         v5    v4  create drink-3
+         v5    v4  set drink-3.day = tue
+         v5    v4  set drink-3.ml = 60
+         v5    v4  link plant-2-waters->drink-3
 ```
 
 That history is your whole story, in the order it happened: two plants adopted (v1, v2 — chapter 6), two drinks

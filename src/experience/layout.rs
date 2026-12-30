@@ -143,6 +143,120 @@ pub struct Column {
     pub width: usize,
 }
 
+/// A report table: columns of text the CLI prints about its own work, laid out by the arithmetic this file already
+/// owns.
+///
+/// An audit's history and a run's repaints are *records* — the same fields repeating down a page — so they read
+/// better as columns than as a label re-typed on every line. They are drawn here rather than in `cli` because a
+/// second aligner would be a second answer to one question: this file decides the gap between two columns, the `~`
+/// that marks a cut cell and which column pays when a page runs out of width, and a report that disagreed with a
+/// frame about those things would be the bug.
+///
+/// A report asks for no width, deliberately. A frame must fit a terminal because it is being looked at; an audit is
+/// being read for a fact, and cutting `set purchase-1.placed_at = …` to land inside 72 columns would hide the
+/// record the caller came for. `budget` exists for a caller that genuinely has one, such as a frame's own note.
+#[derive(Default)]
+pub struct Table {
+    headers: Vec<String>,
+    right: Vec<bool>,
+    rows: Vec<Vec<String>>,
+}
+
+impl Table {
+    /// Columns named by `headers`; `right` says which columns hold values that lean right, as counted numbers do.
+    /// A column the caller says nothing about leans left, because forgetting to state is likelier than meaning it.
+    pub fn new(headers: &[&str], right: &[bool]) -> Self {
+        Table {
+            headers: headers.iter().map(|header| header.to_string()).collect(),
+            right: (0..headers.len())
+                .map(|column| right.get(column).copied().unwrap_or(false))
+                .collect(),
+            rows: Vec::new(),
+        }
+    }
+
+    /// One row, one cell per column. A disagreeing count is a caller mistake: it surfaces as a ragged line in the
+    /// test that prints the table, which is where such a bug is visible, rather than as a refusal that would say
+    /// nothing about the record the caller was trying to report.
+    pub fn push(&mut self, cells: &[&str]) {
+        debug_assert_eq!(
+            cells.len(),
+            self.headers.len(),
+            "a report row must fill every column"
+        );
+        self.rows
+            .push(cells.iter().map(|cell| cell.to_string()).collect());
+    }
+
+    /// The lines, each prefixed with `indent`. Widths are what the content needs; given a `budget` the widest column
+    /// gives first — ties to the earlier one, the rule a [`Frame`] follows — and a cell that no longer fits is cut
+    /// with `~`, so a squeezed table admits it instead of lying about its content.
+    pub fn draw(&self, indent: &str, budget: Option<usize>) -> Vec<String> {
+        let mut widths = (0..self.headers.len())
+            .map(|column| self.natural(column))
+            .collect::<Vec<_>>();
+        if let Some(budget) = budget {
+            while Self::spent(indent, &widths) > budget {
+                let Some(peak) = widths.iter().max().copied() else {
+                    break;
+                };
+                if peak <= 1 {
+                    break;
+                }
+                if let Some(column) = widths.iter().position(|width| *width == peak) {
+                    widths[column] -= 1;
+                }
+            }
+        }
+        let lean = |column: usize| {
+            if self.right.get(column).copied().unwrap_or(false) {
+                Alignment::Right
+            } else {
+                Alignment::Left
+            }
+        };
+        let line = |cells: &[String]| {
+            trim(&format!(
+                "{indent}{}",
+                (0..cells.len())
+                    .map(|column| {
+                        let width = widths.get(column).copied().unwrap_or(0);
+                        pad(&cut(&cells[column], width), width, lean(column))
+                    })
+                    .collect::<Vec<_>>()
+                    .join(GAP)
+            ))
+        };
+        let mut lines = Vec::with_capacity(self.rows.len() + 1);
+        lines.push(line(&self.headers));
+        lines.extend(self.rows.iter().map(|cells| line(cells)));
+        lines
+    }
+
+    /// How wide a column would be if it were never asked to share: its header, or its widest cell.
+    fn natural(&self, column: usize) -> usize {
+        self.headers
+            .get(column)
+            .map(|header| header.chars().count())
+            .unwrap_or(0)
+            .max(
+                self.rows
+                    .iter()
+                    .filter_map(|cells| cells.get(column))
+                    .map(|cell| cell.chars().count())
+                    .max()
+                    .unwrap_or(0),
+            )
+    }
+
+    /// Characters one line of this table occupies: the indent, every column, and the gaps between them.
+    fn spent(indent: &str, widths: &[usize]) -> usize {
+        indent.chars().count()
+            + widths.iter().sum::<usize>()
+            + GAP.len() * widths.len().saturating_sub(1)
+    }
+}
+
 /// What a frame shows, and how wide it made itself doing it.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Frame {
@@ -1100,5 +1214,55 @@ mod tests {
         let ask = Ask::default();
         assert_eq!((ask.select, ask.width), (None, DEFAULT_WIDTH));
         assert_eq!(DEFAULT_WIDTH, 72);
+    }
+
+    #[test]
+    fn a_report_table_gives_every_column_the_width_its_content_needs() {
+        let mut history = Table::new(&["version", "read", "record"], &[true, true, false]);
+        history.push(&["v1", "v0", "create plant-1"]);
+        history.push(&["v10", "v9", "set plant-1.name = Monstera"]);
+
+        // No budget, so the longest record survives whole: an audit is read for a fact, and a cut fact is a worse
+        // report than a wide one. The counted columns lean right, which is what makes the chain readable as
+        // arithmetic down a page instead of as text to be scanned word by word.
+        assert_eq!(
+            history.draw("    ", None),
+            vec![
+                "    version  read  record",
+                "         v1    v0  create plant-1",
+                "        v10    v9  set plant-1.name = Monstera",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_squeezed_report_table_pays_from_the_widest_and_a_tie_goes_to_the_earlier_one() {
+        let mut tied = Table::new(&["a", "b"], &[false, false]);
+        tied.push(&["xxxx", "yyyy"]);
+        // Four characters each, so twelve with the indent and the gap; ten were asked for and both columns are
+        // equally wide, which is the case that must not depend on iteration order.
+        assert_eq!(tied.draw("  ", Some(10)), vec!["  a    b", "  xx~  yy~"]);
+
+        // Uneven: only the wide column gives, and it is the cut cell that says so.
+        let mut reached = Table::new(&["binding", "value"], &[false, false]);
+        reached.push(&["counter.availability", "7"]);
+        reached.push(&["counter.total", "25.00"]);
+        assert_eq!(
+            reached.draw("  ", Some(26)),
+            vec![
+                "  binding            value",
+                "  counter.availabi~  7",
+                "  counter.total      25.00",
+            ],
+            "a cell that already fits is not touched, and one that had to give admits it"
+        );
+    }
+
+    #[test]
+    fn a_table_with_nothing_in_it_still_names_its_columns() {
+        // The empty case is what a caller prints when a write reached nothing, and an header-only answer is honest:
+        // it says which facts were being listed without inventing a row.
+        let quiet = Table::new(&["binding", "value"], &[false, false]);
+        assert_eq!(quiet.draw("    ", None), vec!["    binding  value"]);
     }
 }

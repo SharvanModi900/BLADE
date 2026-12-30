@@ -36,7 +36,7 @@
 //! |---|---|
 //! | [`tree`] | the view as nodes: declared order, element identity, and the [`Site`] that survives an edit |
 //! | [`paint`] | the rules that turn a [`Cell`](crate::execution::Cell) into text, and which way a column leans |
-//! | [`layout`] | the frame: both shapes a [`ViewKind`](crate::definition::ir::ViewKind) declares, and the widths |
+//! | [`layout`] | the frame: both shapes a [`ViewKind`](crate::definition::ir::ViewKind) declares, and the widths — plus [`Table`], which lays out a CLI report with that same arithmetic |
 //! | [`error`] | the two asks a frame cannot honour, and the code each reports under |
 //!
 //! The rules themselves are free functions on purpose — [`paint::cell`] and [`paint::shows`] are what every
@@ -49,5 +49,5 @@ pub mod paint;
 pub mod tree;
 
 pub use error::{Error, Kind};
-pub use layout::{Ask, Column, DEFAULT_WIDTH, Diff, Frame, Line};
+pub use layout::{Ask, Column, DEFAULT_WIDTH, Diff, Frame, Line, Table};
 pub use tree::{Node, Site, Tree};

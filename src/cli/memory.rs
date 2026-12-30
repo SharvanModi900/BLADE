@@ -58,6 +58,7 @@ use std::path::Path;
 use crate::cli::{Code, emit, lifecycle_json, lifecycle_line, refused_json};
 use crate::definition::ir::ApplicationIr;
 use crate::diagnostic::Diagnostic;
+use crate::experience::Table;
 use crate::lifecycle::{
     Failure, Opening, Retained, SnapshotPolicy, Verdict, classify, expect, retain,
 };
@@ -447,12 +448,21 @@ pub(super) fn report(
     if history.is_empty() {
         println!("  history    the store has committed nothing");
     } else {
-        println!("  history    the last {} transaction(s):", history.len());
+        println!(
+            "  history    the last {} transaction(s), one row per record:",
+            history.len()
+        );
+        // The version a frame produced and the version it believed it read from are columns, because that chain of
+        // beliefs is the whole report: scanning twenty rows should show the arithmetic lining up without anyone
+        // counting indentation. Each record keeps its own sentence whole, which is why no width is asked for.
+        let mut table = Table::new(&["version", "read", "record"], &[true, true, false]);
         for (version, expects, records) in &history {
-            println!("      v{version} (read from v{expects})");
             for record in records {
-                println!("        {record}");
+                table.push(&[&format!("v{version}"), &format!("v{expects}"), record]);
             }
+        }
+        for line in table.draw("    ", None) {
+            println!("{line}");
         }
     }
     // The store was verified either way, so a refused prune is the only thing that can make this exit 1: the caller
